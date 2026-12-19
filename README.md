@@ -4,7 +4,7 @@ Terminal UI for machines with Intel AMT (vPro). It reads the state of a machine,
 
 Website: [tetronos.github.io/tetron-amttui](https://tetronos.github.io/tetron-amttui/). The [howto](https://tetronos.github.io/tetron-amttui/howto.html) explains everything from setting up AMT to a remote install.
 
-Early version. Tested with one machine, an Intel NUC 13 Pro (AMT 16.1). Not packaged yet.
+Early version. Tested with one machine, an Intel NUC 13 Pro (AMT 16.1).
 
 ## What it does
 
@@ -22,6 +22,10 @@ Power: on, off, cycle, reset, and once from network, disk or BIOS setup.
 - A machine is recognised by its TLS certificate. The password is only sent if it matches.
 - AMT often goes away for a short time, mostly after a power change. The program looks for it again, also at its other addresses.
 - Passwords come from private files. They are never accepted on the command line and never logged.
+
+## Install
+
+With the [tetronos apt repository](https://tetronos.github.io/apt/): `sudo apt install tetron-amttui`. Binaries are on the [releases page](https://github.com/tetronos/tetron-amttui/releases). [`meshcmd`](https://tetronos.github.io/tetron-amttui/howto.html#software) is a separate download.
 
 ## Build and run
 

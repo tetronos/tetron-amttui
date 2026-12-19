@@ -107,15 +107,14 @@
 </div></section>
 <section id="install"><div class="wrap">
 <h2>Install</h2>
-<p>There is no package yet. Build it from source with Rust 1.91 or newer. It also needs <code>curl</code>, <code>openssl</code> and <code>meshcmd</code>, the program that makes the connections:</p>
-<pre>sudo apt install curl openssl git
-curl -fL -o meshcmd 'https://alt.meshcentral.com/meshagents?meshcmd=6'
-sudo install -m 755 meshcmd /usr/local/bin/
-
-git clone https://github.com/tetronos/tetron-amttui
-cd tetron-amttui
-cargo build --release
-target/release/tetron-amttui</pre>
+<p>On Debian and Ubuntu, install it from the tetronos apt repository:</p>
+<pre>sudo curl -fsSLo /usr/share/keyrings/tetronos-archive-keyring.gpg https://tetronos.github.io/apt/tetronos-archive-keyring.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/tetronos.sources https://tetronos.github.io/apt/tetronos.sources
+sudo apt update &amp;&amp; sudo apt install tetron-amttui</pre>
+<p>It also needs <code>meshcmd</code>, the program that makes the connections. It is a separate download (x86-64):</p>
+<pre>curl -fL -o meshcmd 'https://alt.meshcentral.com/meshagents?meshcmd=6'
+sudo install -m 755 meshcmd /usr/local/bin/</pre>
+<p>Binaries for x86_64 and aarch64 Linux are on the <a href="https://github.com/tetronos/tetron-amttui/releases">releases page</a>. To build it from source, see the <a href="howto.html#software">howto</a>.</p>
 <p>Press <code>s</code> to scan your network, or <code>a</code> to add a machine. AMT must be set up on the machine first: the <a href="howto.html">howto</a> starts there and explains every step, also with plain Linux tools.</p>
 </div></section>
 <section><div class="wrap"><div class="card"><h3>Early development</h3><p>Tested on hardware with one machine, an Intel NUC 13 Pro with AMT 16.1. It has no remote screen (KVM) and can not enter a user consent code. Images of 2 GiB or more do not work with meshcmd and are refused. Keep AMT on a private network.</p></div></div></section>

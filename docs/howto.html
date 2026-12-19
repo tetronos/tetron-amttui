@@ -127,7 +127,14 @@ meshcmd                                       # prints its version and its actio
 <li>No checksum or signature is published for this file, so HTTPS is the only protection. tetron-amttui was tested with version 1.2.5, SHA-256 <code>e2020878557cd6e6663c1681ac7d1bf7b424c946c664f966da6df2bd78551eed</code>, and tells you when it finds another file.</li>
 </ul>
 <h3>tetron-amttui</h3>
-<p>Needs Rust 1.91 or newer, for example from <a href="https://rustup.rs/">rustup.rs</a>.</p>
+<p>On Debian and Ubuntu, from the <a href="https://tetronos.github.io/apt/">tetronos apt repository</a>. <code>tetron-netboot</code> is for big images and remote installs (sections 10 and 11):</p>
+<pre>sudo curl -fsSLo /usr/share/keyrings/tetronos-archive-keyring.gpg https://tetronos.github.io/apt/tetronos-archive-keyring.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/tetronos.sources https://tetronos.github.io/apt/tetronos.sources
+sudo apt update
+sudo apt install tetron-amttui tetron-netboot
+tetron-amttui --version</pre>
+<p>The first two lines are needed once: the key that signs the packages, and the address of the repository. Binaries for other distributions are on the <a href="https://github.com/tetronos/tetron-amttui/releases">releases page</a>.</p>
+<p>Or build it from source with Rust 1.91 or newer, for example from <a href="https://rustup.rs/">rustup.rs</a>:</p>
 <pre>git clone https://github.com/tetronos/tetron-amttui
 cd tetron-amttui
 cargo build --release
@@ -249,9 +256,8 @@ terminal_output serial console</pre>
 <section id="netboot"><div class="wrap">
 <h2>10. Start big images: tetron-netboot</h2>
 <p><a href="https://github.com/tetronos/tetron-netboot">tetron-netboot</a> takes a full ISO and makes a small one that holds only the boot loader, the kernel and the initrd. The started system loads the rest from your computer over HTTP, directly out of the full ISO.</p>
-<pre>git clone https://github.com/tetronos/tetron-netboot
-cd tetron-netboot &amp;&amp; cargo build --release
-target/release/tetron-netboot run --iso FULL.iso --out small.iso --tty ttyS4 --ioport 0x30a0</pre>
+<pre>sudo apt install tetron-netboot
+tetron-netboot run --iso FULL.iso --out small.iso --tty ttyS4 --ioport 0x30a0</pre>
 <p>Leave it running. In a second terminal:</p>
 <pre>tetron-amttui boot lab-nuc small.iso</pre>
 <p>The default profile is for the TetronOS live system. <code>--profile ubuntu-server</code> and <code>--profile alpine-virt</code> exist too, and were tested in a virtual machine only. Ubuntu Server loads its whole ISO into memory and needs 10 GB of it.</p>
@@ -283,7 +289,6 @@ ssh_keys = ["ssh-ed25519 ..."]     # optional
 invite = "..."                     # optional, joins this network at the first start</pre>
 <p>The Info screen of tetron-amttui shows the disk model. Inside a running Linux, <code>lsblk -d -o NAME,MODEL,SERIAL,SIZE</code> shows both. Keep the file private with <code>chmod 600 install.toml</code>.</p>
 <pre>git clone https://github.com/tetronos/tetronos-install
-export PATH="$PATH:$HOME/tetron-netboot/target/release"    # where tetron-netboot was built
 tetronos-install/scripts/tetronos-install-remote --iso TETRONOS.iso --config install.toml \
     --amt lab-nuc --tty ttyS4 --ioport 0x30a0</pre>
 <ol>
