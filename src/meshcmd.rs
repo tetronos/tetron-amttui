@@ -48,7 +48,7 @@ pub fn locate(given: Option<&Path>) -> Result<Tool, String> {
         .map(|d| d.join("meshcmd"))
         .find(|p| p.is_file())
         .map(|path| Tool { path })
-        .ok_or_else(|| "meshcmd not found (looked in our own folder and the PATH)".into())
+        .ok_or_else(|| "the program meshcmd is missing. It makes the connections to AMT and is a separate download:\nhttps://tetronos.github.io/tetron-amttui/howto.html#software\n(looked in /usr/lib/tetron-amttui and the PATH)".into())
 }
 
 /// The name of the tested version this file is, or `None` for any other file.

@@ -101,7 +101,7 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
     let list = list.ok_or("no HOME, use --hosts")?;
     // No list is normal at the first start. A list that was named must exist.
     let machines = if given || list.exists() { hosts::load(&list)? } else { vec![] };
-    let tools = Tools { meshcmd: meshcmd::locate(tool.as_deref()).map_err(|e| format!("{e}. Use --meshcmd FILE."))?, curl };
+    let tools = Tools { meshcmd: meshcmd::locate(tool.as_deref()).map_err(|e| format!("{e}\nAnother place is given with --meshcmd FILE."))?, curl };
     let relock = (relock > 0).then(|| Duration::from_secs(relock * 60));
     Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix }, job))
 }

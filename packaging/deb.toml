@@ -1,0 +1,21 @@
+# Package description for mkdeb (https://github.com/tetronos/tetron-packaging).
+# Built in release CI by the build-deb action. mkdeb computes the libc6 floor
+# from the binary.
+name = "tetron-amttui"
+description = "Terminal UI for Intel AMT (vPro) machines"
+long_description = """
+Text console, power control, event log and start from an ISO for machines
+with Intel AMT, over the network, with mouse and keyboard. It needs the
+program meshcmd, which is not in Debian or Ubuntu: see
+https://tetronos.github.io/tetron-amttui/howto.html#software
+Early development."""
+section = "admin"
+license = "MPL-2.0"
+homepage = "https://github.com/tetronos/tetron-amttui"
+depends = ["curl", "openssl"]
+smoke = "tetron-amttui --version"
+
+[[files]]
+src = "binary"
+dst = "usr/bin/tetron-amttui"
+mode = "0755"
