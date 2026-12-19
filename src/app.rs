@@ -19,6 +19,7 @@ use tetron_amttui::console::{self, Console};
 use tetron_amttui::discover::{self, Fingerprint, Found};
 use tetron_amttui::inventory::{self, Inventory};
 use tetron_amttui::machine::{self, Command, Handle, News, Settings, State};
+use tetron_amttui::output::{self, Change};
 use tetron_amttui::web::{self, Place, Spot, Web};
 use tetron_amttui::{audit, hosts};
 
@@ -205,6 +206,9 @@ pub enum Mode {
     WebWhere { list: Vec<Spot>, at: usize },
     /// It runs: its address, and how to open it.
     WebOn,
+    /// Switching on a graphics output over SSH: the login that is typed, and
+    /// the row of the choice.
+    Output { target: String, at: usize },
     /// A thread is at work. Esc stops waiting for it.
     Wait(String),
 }
@@ -282,9 +286,19 @@ pub struct App {
     pub last_dir: PathBuf,
     /// MeshCommander, for all machines.
     pub web: Option<Web>,
-    /// A program that shall have the terminal now, and its argument. The main
-    /// loop runs it.
-    pub foreground: Option<(String, String)>,
+    /// A program that shall have the terminal now. The main loop runs it.
+    pub foreground: Option<Foreground>,
+    /// The SSH login that was used last, for each machine.
+    logins: Vec<(String, String)>,
+}
+
+/// A program that needs the whole terminal for a while.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Foreground {
+    /// tetron-ladybird with this address.
+    Browser(String),
+    /// The output of a machine, over SSH.
+    Output { name: String, target: String, what: Change },
 }
 
 impl App {
@@ -319,6 +333,7 @@ impl App {
             last_dir: std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from),
             web: None,
             foreground: None,
+            logins: vec![],
         }
     }
 
@@ -651,7 +666,8 @@ impl App {
                 self.record("-", "MeshCommander ended");
                 self.say(Kind::Good, "MeshCommander ended, its page is closed for everybody");
             }
-            KeyCode::Char('l') if in_path(LADYBIRD) => self.foreground = Some((LADYBIRD.into(), url)),
+            KeyCode::Char('l') if in_path(LADYBIRD) => self.foreground = Some(Foreground::Browser(url)),
+            KeyCode::Char('n') => self.ask_output(),
             KeyCode::Char('l') => self.say(Kind::Warn, "tetron-ladybird is not installed. Open the address in another browser"),
             KeyCode::Char('g') if graphical => {
                 let quiet = std::process::Stdio::null;
@@ -667,6 +683,49 @@ impl App {
             KeyCode::Char('g') => self.say(Kind::Warn, "no desktop here. Open the address on another computer"),
             _ => {}
         }
+    }
+
+    /// No monitor, no picture: ask how to log in to the system on the machine.
+    fn ask_output(&mut self) {
+        let Some(m) = self.machine() else { return };
+        let old = self.logins.iter().find(|(n, _)| *n == m.target.name).map(|(_, t)| t.clone());
+        let target = old.unwrap_or_else(|| {
+            let address = m.os_address().or_else(|| m.address.clone()).unwrap_or_default();
+            format!("{}@{address}", std::env::var("USER").unwrap_or_else(|_| "root".into()))
+        });
+        self.mode = Mode::Output { target, at: 0 };
+    }
+
+    fn key_output(&mut self, code: KeyCode, mut target: String, at: usize) {
+        let at = match code {
+            KeyCode::Esc => return self.mode = Mode::WebOn,
+            KeyCode::Enter => {
+                self.mode = Mode::Output { target: target.clone(), at };
+                return self.run_output(target, Change::ALL[at]);
+            }
+            KeyCode::Up => at.saturating_sub(1),
+            KeyCode::Down => (at + 1).min(Change::ALL.len() - 1),
+            _ => {
+                edit(&mut target, code);
+                at
+            }
+        };
+        self.mode = Mode::Output { target, at };
+    }
+
+    fn run_output(&mut self, target: String, what: Change) {
+        let Some(name) = self.machine().map(|m| m.target.name.clone()) else { return };
+        if !self.unlocked {
+            return self.say(Kind::Warn, "locked: press Esc twice, then u, to change something on the machine");
+        }
+        if !output::good_target(&target) {
+            return self.say(Kind::Bad, "this is no login for ssh. Like: USER@ADDRESS");
+        }
+        self.logins.retain(|(n, _)| *n != name);
+        self.logins.push((name.clone(), target.clone()));
+        // Back to the page after it. The choice must not wait for a second Enter.
+        self.mode = Mode::WebOn;
+        self.foreground = Some(Foreground::Output { name, target, what });
     }
 
     // ----- console ------------------------------------------------------------
@@ -1243,6 +1302,7 @@ impl App {
             },
             Mode::Files { dir, list, at, second } => self.key_files(code, dir, list, at, second),
             Mode::WebOn => self.key_web(code),
+            Mode::Output { target, at } => self.key_output(code, target, at),
             Mode::WebWhere { list, at } => {
                 let at = match code {
                     KeyCode::Esc | KeyCode::Char('w' | 'q') => return,
@@ -1409,7 +1469,7 @@ impl App {
         let clean = text.lines().next().unwrap_or_default().trim().to_string();
         match &mut self.mode {
             Mode::Form(f) => f.text[f.at].0.push_str(&clean),
-            Mode::Scan(s) => s.push_str(&clean),
+            Mode::Scan(s) | Mode::Output { target: s, .. } => s.push_str(&clean),
             // A path that was copied somewhere else.
             Mode::Files { second, .. } => {
                 let second = *second;
@@ -1465,6 +1525,7 @@ impl App {
             }
             Hit::Item(i) => match &mut self.mode {
                 Mode::Form(f) => f.at = i,
+                Mode::Output { at, .. } => *at = i,
                 Mode::Found { at, .. } if *at != i => *at = i,
                 Mode::Files { at, .. } | Mode::WebWhere { at, .. } if *at != i => *at = i,
                 Mode::Found { .. } | Mode::Files { .. } | Mode::WebWhere { .. } => self.key(KeyCode::Enter, KeyModifiers::NONE),

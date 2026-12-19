@@ -14,6 +14,7 @@ use std::time::Duration;
 use tetron_amttui::amt::{BootDevice, Error, Power, PowerAction};
 use tetron_amttui::{console, media};
 use tetron_amttui::machine::State;
+use tetron_amttui::output::Change;
 use tetron_amttui::web::Place;
 
 const WIDE: usize = 120;
@@ -867,9 +868,11 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
                 (who, Kind::Dim),
                 ("It has no login of its own, but asks for the AMT password. The lock of".into(), Kind::Dim),
                 ("this program does not apply there.".into(), Kind::Dim),
-                ("A black screen means that no monitor is connected.".into(), Kind::Dim),
+                ("A black screen means that no monitor is connected: press n.".into(), Kind::Dim),
                 ("tetron-ladybird shows the screen only in a terminal with pictures".into(), Kind::Dim),
                 ("(VTium, kitty, Ghostty, WezTerm).".into(), Kind::Dim),
+                (String::new(), Kind::Normal),
+                ("g browser  l tetron-ladybird  n no monitor  x stop it  Esc close".into(), Kind::Dim),
             ];
             let a = dialog(app, c, &title, url.chars().count().max(70).min(c.w - 4), text.len() + 2);
             for (i, (t, k)) in text.iter().enumerate() {
@@ -877,13 +880,36 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
             }
             let mut list = vec![];
             if has_desktop() {
-                list.push(("[ Browser (g) ]", key('g'), Kind::Sel));
+                list.push(("[ Browser ]", key('g'), Kind::Sel));
             }
             if in_path(LADYBIRD) {
-                list.push(("[ tetron-ladybird (l) ]", key('l'), if list.is_empty() { Kind::Sel } else { Kind::Head }));
+                list.push(("[ tetron-ladybird ]", key('l'), if list.is_empty() { Kind::Sel } else { Kind::Head }));
             }
-            list.extend([("[ Stop it (x) ]", key('x'), Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)]);
+            list.push(("[ No monitor ]", key('n'), Kind::Head));
+            list.extend([("[ Stop it ]", key('x'), Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)]);
             buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &list);
+        }
+        Mode::Output { target, at } => {
+            let a = dialog(app, c, "PICTURE WITHOUT A MONITOR", 70.min(c.w - 4), Change::ALL.len() + 11);
+            let text = [
+                "Without a monitor Linux switches the graphics outputs off, and the",
+                "remote screen is black. This switches one on, over SSH. It needs Linux",
+                "on the machine, and a user there who may use sudo.",
+            ];
+            for (i, t) in text.iter().enumerate() {
+                c.text(a.x, a.y + i, a.w, t, Kind::Normal);
+            }
+            c.text(a.x, a.y + 4, 12, "SSH login", Kind::Dim);
+            c.line(a.x + 12, a.y + 4, a.w.saturating_sub(12), &format!("{target}_"), Kind::Sel);
+            for (i, w) in Change::ALL.iter().enumerate() {
+                c.line(a.x, a.y + 6 + i, a.w, &format!(" ({}) {}", if i == at { "o" } else { " " }, w.label()), if i == at { Kind::Head } else { Kind::Normal });
+                app.hits.push((Rect::new(a.x, a.y + 6 + i, a.w, 1), Hit::Item(i)));
+            }
+            let y = a.y + 7 + Change::ALL.len();
+            c.text(a.x, y, a.w, "All commands are shown and asked for before they run. BIOS and boot", Kind::Dim);
+            c.text(a.x, y + 1, a.w, "menu stay black, they need a monitor or a dummy plug.", Kind::Dim);
+            let (t, k) = if app.unlocked { ("[ Show commands (Enter) ]", Kind::Head) } else { ("[ Show commands (Enter) ]", Kind::Dim) };
+            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[(t, ENTER, k), ("[ Back (Esc) ]", ESC, Kind::Head)]);
         }
         Mode::Found { network, list, at } => {
             let a = dialog(app, c, &format!("FOUND IN {network}"), 66.min(c.w - 4), list.len().min(c.h - 6) + 2);
@@ -1364,6 +1390,20 @@ mod tests {
         l.press("\x1b");
         assert!(!l.shown().contains("IN A BROWSER"));
         l.press("w");
+        assert!(l.shown().contains("IN A BROWSER: nuc1"));
+        // No monitor: locked, then with a bad login, then ready to be asked.
+        l.click("[ No monitor ]");
+        assert!(l.shown().contains("PICTURE WITHOUT A MONITOR") && l.shown().contains("@192.0.2.1_"), "{}", l.shown());
+        l.press("$\n");
+        assert!(l.app.foreground.is_none() && l.shown().contains("locked: press Esc twice"));
+        l.press("\x1b\x1buwn; x\n");
+        assert!(l.app.foreground.is_none() && l.shown().contains("no login for ssh"));
+        for _ in 0..3 {
+            l.app.key(KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        l.press("$\n");
+        let Some(crate::app::Foreground::Output { name, target, what }) = l.app.foreground.take() else { panic!("{}", l.shown()) };
+        assert!(name == "nuc1" && target.ends_with("@192.0.2.1") && what == Change::Always, "{target} {what:?}");
         assert!(l.shown().contains("IN A BROWSER: nuc1"));
         let at = l.app.web.as_ref().unwrap().at();
         l.press("x");

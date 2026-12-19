@@ -7,7 +7,7 @@ mod export;
 mod keys;
 mod ui;
 
-use app::{App, Options};
+use app::{App, Foreground, Options};
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::{cursor, execute, queue, terminal};
 use std::io::{self, IsTerminal, Write};
@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tetron_amttui::amt::{Target, Tools};
 use tetron_amttui::machine::Settings;
-use tetron_amttui::{audit, console, hosts, meshcmd, proc, web};
+use tetron_amttui::{audit, console, hosts, meshcmd, output, proc, web};
 
 const USAGE: &str = "tetron-amttui: terminal UI for Intel AMT (vPro) machines, using meshcmd
 
@@ -181,6 +181,52 @@ impl Drop for TermGuard {
     }
 }
 
+/// Run a program in the terminal. Ctrl-C is for that program and must not end
+/// this one, which has connections open.
+fn status(c: &mut std::process::Command) -> io::Result<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        let before = libc::signal(libc::SIGINT, libc::SIG_IGN);
+        c.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+        let r = c.status();
+        libc::signal(libc::SIGINT, before);
+        r
+    }
+}
+
+/// Show the commands, ask, and run them on the machine.
+fn switch_output(name: &str, target: &str, what: output::Change, audit_dir: Option<&std::path::Path>) -> (String, canvas::Kind) {
+    use canvas::Kind;
+    let mut line = String::new();
+    // Text of an earlier run would look like a part of this one.
+    let _ = execute!(io::stdout(), terminal::Clear(terminal::ClearType::All), cursor::MoveTo(0, 0));
+    println!("These commands run on {name} as root, over ssh {target}:\n\n{}", output::script(what));
+    print!("Run them? [y/N] ");
+    let _ = io::stdout().flush();
+    if io::stdin().read_line(&mut line).is_err() || !matches!(line.trim(), "y" | "Y" | "yes") {
+        return ("cancelled, nothing was changed".into(), Kind::Normal);
+    }
+    // A change that can not be recorded is not made.
+    if let Some(d) = audit_dir
+        && let Err(e) = audit::record(d, name, &format!("graphics output over ssh {target}: {}", what.label()))
+    {
+        return (e, Kind::Bad);
+    }
+    let r = status(&mut output::command(target, what));
+    print!("\nPress Enter to go back. ");
+    let _ = io::stdout().flush();
+    let _ = io::stdin().read_line(&mut line);
+    match r {
+        Ok(s) if s.success() => (format!("{name}: {}: done", what.label()), Kind::Good),
+        Ok(s) if s.code() == Some(255) => (format!("ssh {target} did not work"), Kind::Bad),
+        Ok(s) => (format!("{name}: not done completely ({s})"), Kind::Warn),
+        Err(e) => (format!("ssh: {e}"), Kind::Bad),
+    }
+}
+
 /// Draw one frame. The synchronized update keeps terminals that know it from
 /// showing half of it.
 fn redraw(app: &mut App, out: &mut impl Write) -> io::Result<()> {
@@ -236,15 +282,17 @@ fn run(machines: Vec<Target>, options: Options) -> io::Result<()> {
         }
         // Another program gets the terminal until it ends. The workers go on,
         // their news waits in the channel.
-        if let Some((program, argument)) = app.foreground.take() {
+        if let Some(f) = app.foreground.take() {
             drop(guard);
-            let r = std::process::Command::new(&program).arg(argument).status();
-            guard = TermGuard::enter()?;
-            app.status = match r {
-                Ok(s) if s.success() => (format!("{program} was closed"), canvas::Kind::Normal),
-                Ok(s) => (format!("{program} ended with an error ({s})"), canvas::Kind::Warn),
-                Err(e) => (format!("{program}: {e}"), canvas::Kind::Bad),
+            app.status = match f {
+                Foreground::Browser(url) => match status(std::process::Command::new(app::LADYBIRD).arg(url)) {
+                    Ok(s) if s.success() => ("tetron-ladybird was closed".into(), canvas::Kind::Normal),
+                    Ok(s) => (format!("tetron-ladybird ended with an error ({s})"), canvas::Kind::Warn),
+                    Err(e) => (format!("tetron-ladybird: {e}"), canvas::Kind::Bad),
+                },
+                Foreground::Output { name, target, what } => switch_output(&name, &target, what, app.options.settings.audit_dir.as_deref()),
             };
+            guard = TermGuard::enter()?;
             dirty = true;
         }
         dirty |= app.console().is_some_and(|c| c.take_dirty());

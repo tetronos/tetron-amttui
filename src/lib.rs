@@ -15,6 +15,7 @@
 //! - `media`: an image file as the CD of a machine, and starting from it
 //! - `session`: what the console and boot media have in common
 //! - `web`: MeshCommander in a browser, for the screen of a machine
+//! - `output`: a picture for it without a monitor, over SSH
 //! - `audit`: the record of every change
 //! - `proc`: starts every outside program, with a time limit
 
@@ -27,6 +28,7 @@ pub mod inventory;
 pub mod machine;
 pub mod media;
 pub mod meshcmd;
+pub mod output;
 pub mod proc;
 pub mod session;
 pub mod web;
