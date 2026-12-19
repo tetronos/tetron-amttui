@@ -2,6 +2,8 @@
 
 Terminal UI for machines with Intel AMT (vPro). It reads the state of a machine, switches its power, opens its text console and starts it from an ISO, all over the network, also when the machine is off or its system is broken. It uses [`meshcmd`](https://github.com/Ylianst/MeshCommander) for the connections.
 
+Website: [tetronos.github.io/tetron-amttui](https://tetronos.github.io/tetron-amttui/). The [howto](https://tetronos.github.io/tetron-amttui/howto.html) explains everything from setting up AMT to a remote install.
+
 Early version. Tested with one machine, an Intel NUC 13 Pro (AMT 16.1). Not packaged yet.
 
 ## What it does

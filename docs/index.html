@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="images/icon.svg">
+<link rel="icon" type="image/png" href="images/icon.png">
+<link rel="apple-touch-icon" href="images/icon.png">
+<script>try{var t=localStorage.getItem("theme");document.documentElement.setAttribute("data-theme",t==="dark"?"dark":"light")}catch(e){}</script>
+<title>tetron-amttui: Intel AMT (vPro) machines in the terminal</title>
+<meta name="description" content="A terminal UI for Intel AMT (vPro) machines: serial console, power control, event log, and starting a machine from an ISO over the network. Open source, for Linux.">
+<style>
+  :root { --bg:#0e1116; --surface:#161b22; --fg:#e6eaf0; --muted:#98a3b1; --border:#2a323d; --accent:#7ee0b0; --accent-2:#8fb8dc;
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace; --sans:system-ui,-apple-system,"Segoe UI",sans-serif; color-scheme:dark; }
+  @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --bg:#f6f8fa; --surface:#ffffff; --fg:#1b222c; --muted:#556170; --border:#d5dce5;
+    --accent:#14744c; --accent-2:#2a5f8f; color-scheme:light; } }
+  :root[data-theme="light"] { --bg:#f6f8fa; --surface:#ffffff; --fg:#1b222c; --muted:#556170; --border:#d5dce5; --accent:#14744c; --accent-2:#2a5f8f; color-scheme:light; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.65 var(--sans); -webkit-font-smoothing:antialiased; }
+  a { color:var(--accent-2); }
+  :focus-visible { outline:2px solid var(--accent-2); outline-offset:2px; }
+  .wrap { max-width:62rem; margin:0 auto; padding:0 16px; }
+  nav { border-bottom:1px solid var(--border); }
+  nav .wrap { display:flex; gap:16px; align-items:center; height:48px; font:.85rem var(--mono); }
+  nav .brand { display:flex; align-items:center; gap:8px; color:var(--accent); font-weight:700; margin-right:auto; text-decoration:none; }
+  nav .brand img { width:20px; height:20px; }
+  nav a { color:var(--muted); text-decoration:none; } nav a:hover { color:var(--fg); }
+  .tbtn { background:none; color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:3px 10px; font:.75rem var(--mono); cursor:pointer; }
+  header { padding:3.5rem 0 2rem; }
+  h1 { font-size:clamp(2rem,7vw,3.4rem); line-height:1.05; letter-spacing:-.03em; margin:0 0 1rem; }
+  h1 em { font-style:normal; color:var(--accent); }
+  h2 { font-size:1.4rem; margin:0 0 .8rem; }
+  .lede { font-size:1.15rem; color:var(--muted); max-width:42rem; margin:0; }
+  section { padding:2.5rem 0; border-top:1px solid var(--border); }
+  pre { background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:12px 14px; overflow-x:auto; font:.85rem/1.5 var(--mono); margin:.4rem 0 1.2rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(17rem,1fr)); gap:12px; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .card h3 { margin:0 0 .3rem; font:600 1rem var(--mono); }
+  .card p { margin:0 0 .5rem; color:var(--muted); font-size:.93rem; }
+  .card .links { font:.8rem var(--mono); display:flex; gap:12px; }
+  .btn { display:inline-block; margin:1.4rem 8px 0 0; padding:10px 18px; border-radius:8px; background:var(--accent); color:var(--bg); font-weight:600; text-decoration:none; }
+  .btn.ghost { background:none; color:var(--fg); border:1px solid var(--border); }
+  .beta { display:inline-block; font:.72rem var(--mono); letter-spacing:.12em; text-transform:uppercase; color:var(--accent); border:1px solid var(--accent); border-radius:99px; padding:2px 10px; margin:3rem 0 1rem; }
+  .shot { margin:2rem 0 0; border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+  .shot img { display:block; width:100%; height:auto; }
+  .sub { color:var(--muted); font-size:.88rem; margin:.8rem 0 0; }
+  .flavors { display:grid; grid-template-columns:repeat(auto-fit,minmax(18rem,1fr)); gap:12px; margin-top:1.4rem; }
+  .flavors .card .btn { margin-top:.6rem; }
+  .flavors .card .sub { margin-top:.6rem; }
+  footer { padding:2rem 0 3rem; border-top:1px solid var(--border); color:var(--muted); font-size:.85rem; }
+  header.wrap { padding-bottom:2.5rem; }
+  header .lede { margin-bottom:.4rem; }
+  .shot-block figure { margin:0; }
+  figure.shot { margin:1.2rem auto 0; max-width:85%; }
+  figure.shot figcaption { padding:6px 12px; }
+  figure pre { background:#0b0e13; color:#d5dbe3; line-height:1.25; font-size:clamp(7px,1.15vw,11.5px); margin:.4rem 0 0; }
+  figcaption, .shot-block > p { color:var(--muted); }
+  figcaption { font-size:.88rem; margin-top:6px; }
+  code { font-family:var(--mono); }
+  @media (max-width:640px) { nav .opt { display:none; } }
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a class="brand" href="https://tetronos.github.io/"><img src="images/icon.svg" alt="">tetronos</a>
+  <a class="opt" href="#features">Features</a>
+  <a class="opt" href="#install">Install</a>
+  <a href="howto.html">Howto</a>
+  <a href="https://tetronos.github.io/#projects">Projects</a>
+  <a href="https://github.com/tetronos/tetron-amttui">GitHub</a>
+  <button class="tbtn" id="theme" type="button" aria-label="Toggle light and dark theme">theme</button>
+</div></nav>
+<header class="wrap">
+  <span class="beta">Early development</span>
+  <h1>Your vPro machines, in the <em>terminal</em>.</h1>
+  <p class="lede">Many business PCs, laptops and NUCs have Intel AMT, a small computer inside that answers on the network even when the machine is off or its system is broken. tetron-amttui uses it to show the text console, switch the power, read the event log and start the machine from an ISO. Part of the tetron suite; works without tetron.</p>
+  <a class="btn" href="#install">Install</a><a class="btn ghost" href="howto.html">Read the howto</a><a class="btn ghost" href="https://github.com/tetronos/tetron-amttui">tetron-amttui on GitHub</a>
+  <figure class="shot"><img src="images/info.png" alt="Info screen: power state, AMT version, model, BIOS, CPU, memory, disk and last events of a machine" width="1440" height="816" loading="lazy"><figcaption>Info screen: what the machine is, and what it did last. Example data.</figcaption></figure>
+</header>
+<main>
+<section id="features"><div class="wrap">
+<h2>Features</h2>
+<div class="grid">
+<div class="card"><h3>Console over the network</h3><p>Boot menu, kernel messages and login over Serial-over-LAN. It opens again by itself after a restart.</p></div>
+<div class="card"><h3>Power</h3><p>On, off, cycle and reset. The next start can go once to the network, the disk or the BIOS setup.</p></div>
+<div class="card"><h3>Start from an ISO</h3><p>Attach an image from your computer as a virtual CD and start the machine from it. Nobody has to plug in a USB stick.</p></div>
+<div class="card"><h3>Finds machines</h3><p>Scans your network for Intel AMT, and looks for a machine again when its address changes.</p></div>
+<div class="card"><h3>Mouse or keyboard</h3><p>Click anything, or never touch the mouse. Works over SSH.</p></div>
+<div class="card"><h3>Careful by default</h3><p>Starts read-only, asks before every change and keeps an audit log. The password only goes to a machine with the certificate you accepted.</p></div>
+</div>
+</div></section>
+<section><div class="wrap shot-block">
+<h2>Restart it while you watch</h2>
+<p>The power menu opens over the console, and the console comes back after the restart. Choose "boot menu on console" to see the boot loader too.</p>
+<figure class="shot"><img src="images/power.png" alt="Power menu open over the console of a machine" width="1440" height="816" loading="lazy"><figcaption>Power menu over the console. Every change asks first.</figcaption></figure>
+</div></section>
+<section><div class="wrap shot-block">
+<h2>Start from an image on your computer</h2>
+<p>Pick an ISO, and the machine is powered off, gets it as a CD and starts from it. The same works without the screens: <code>tetron-amttui boot NAME IMAGE.iso</code>.</p>
+<figure class="shot"><img src="images/media.png" alt="Media screen with a chosen ISO image, its size, and the time to read all of it" width="1440" height="816" loading="lazy"><figcaption>Media screen: the image, how the machine can start from it, and how long reading all of it would take.</figcaption></figure>
+<p>This virtual CD is slow, about 400 KB/s, so big images are not practical. <a href="https://github.com/tetronos/tetron-netboot">tetron-netboot</a> makes a small ISO out of a big one and sends the rest over HTTP. Together they can <a href="howto.html#unattended">install TetronOS with nobody at the machine</a>.</p>
+</div></section>
+<section id="install"><div class="wrap">
+<h2>Install</h2>
+<p>There is no package yet. Build it from source with Rust 1.91 or newer. It also needs <code>curl</code>, <code>openssl</code> and <code>meshcmd</code>, the program that makes the connections:</p>
+<pre>sudo apt install curl openssl git
+curl -fL -o meshcmd 'https://alt.meshcentral.com/meshagents?meshcmd=6'
+sudo install -m 755 meshcmd /usr/local/bin/
+
+git clone https://github.com/tetronos/tetron-amttui
+cd tetron-amttui
+cargo build --release
+target/release/tetron-amttui</pre>
+<p>Press <code>s</code> to scan your network, or <code>a</code> to add a machine. AMT must be set up on the machine first: the <a href="howto.html">howto</a> starts there and explains every step, also with plain Linux tools.</p>
+</div></section>
+<section><div class="wrap"><div class="card"><h3>Early development</h3><p>Tested on hardware with one machine, an Intel NUC 13 Pro with AMT 16.1. It has no remote screen (KVM) and can not enter a user consent code. Images of 2 GiB or more do not work with meshcmd and are refused. Keep AMT on a private network.</p></div></div></section>
+</main>
+<footer><div class="wrap">Open source under the <a href="https://github.com/tetronos/tetron-amttui/blob/main/LICENSE">MPL-2.0</a> license. <a href="https://github.com/tetronos/tetron-amttui/issues">Report a problem</a>. Back to <a href="https://tetronos.github.io/">tetronos</a>. Intel, vPro and Intel AMT are trademarks of Intel Corporation; this project is not affiliated with Intel.</div></footer>
+<script>
+document.getElementById("theme").addEventListener("click", function () {
+  var r = document.documentElement, cur = r.getAttribute("data-theme");
+  if (!cur) cur = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  var next = cur === "light" ? "dark" : "light";
+  r.setAttribute("data-theme", next);
+  try { localStorage.setItem("theme", next); } catch (e) {}
+});
+</script>
+</body>
+</html>

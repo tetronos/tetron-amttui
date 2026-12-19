@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="images/icon.svg">
+<link rel="icon" type="image/png" href="images/icon.png">
+<link rel="apple-touch-icon" href="images/icon.png">
+<script>try{var t=localStorage.getItem("theme");document.documentElement.setAttribute("data-theme",t==="dark"?"dark":"light")}catch(e){}</script>
+<title>tetron-amttui howto: manage Intel AMT (vPro) machines from Linux</title>
+<meta name="description" content="Step by step: check for Intel AMT, set it up, open the serial console, switch the power, start from an ISO over the network and install a system remotely, from Linux.">
+<style>
+  :root { --bg:#0e1116; --surface:#161b22; --fg:#e6eaf0; --muted:#98a3b1; --border:#2a323d; --accent:#7ee0b0; --accent-2:#8fb8dc;
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace; --sans:system-ui,-apple-system,"Segoe UI",sans-serif; color-scheme:dark; }
+  @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --bg:#f6f8fa; --surface:#ffffff; --fg:#1b222c; --muted:#556170; --border:#d5dce5;
+    --accent:#14744c; --accent-2:#2a5f8f; color-scheme:light; } }
+  :root[data-theme="light"] { --bg:#f6f8fa; --surface:#ffffff; --fg:#1b222c; --muted:#556170; --border:#d5dce5; --accent:#14744c; --accent-2:#2a5f8f; color-scheme:light; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.65 var(--sans); -webkit-font-smoothing:antialiased; }
+  a { color:var(--accent-2); }
+  :focus-visible { outline:2px solid var(--accent-2); outline-offset:2px; }
+  .wrap { max-width:62rem; margin:0 auto; padding:0 16px; }
+  nav { border-bottom:1px solid var(--border); }
+  nav .wrap { display:flex; gap:16px; align-items:center; height:48px; font:.85rem var(--mono); }
+  nav .brand { display:flex; align-items:center; gap:8px; color:var(--accent); font-weight:700; margin-right:auto; text-decoration:none; }
+  nav .brand img { width:20px; height:20px; }
+  nav a { color:var(--muted); text-decoration:none; } nav a:hover { color:var(--fg); }
+  .tbtn { background:none; color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:3px 10px; font:.75rem var(--mono); cursor:pointer; }
+  header { padding:3.5rem 0 2rem; }
+  h1 { font-size:clamp(2rem,7vw,3.4rem); line-height:1.05; letter-spacing:-.03em; margin:0 0 1rem; }
+  h1 em { font-style:normal; color:var(--accent); }
+  h2 { font-size:1.4rem; margin:0 0 .8rem; }
+  .lede { font-size:1.15rem; color:var(--muted); max-width:42rem; margin:0; }
+  section { padding:2.5rem 0; border-top:1px solid var(--border); }
+  pre { background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:12px 14px; overflow-x:auto; font:.85rem/1.5 var(--mono); margin:.4rem 0 1.2rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(17rem,1fr)); gap:12px; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .card h3 { margin:0 0 .3rem; font:600 1rem var(--mono); }
+  .card p { margin:0 0 .5rem; color:var(--muted); font-size:.93rem; }
+  .card .links { font:.8rem var(--mono); display:flex; gap:12px; }
+  .btn { display:inline-block; margin:1.4rem 8px 0 0; padding:10px 18px; border-radius:8px; background:var(--accent); color:var(--bg); font-weight:600; text-decoration:none; }
+  .btn.ghost { background:none; color:var(--fg); border:1px solid var(--border); }
+  .beta { display:inline-block; font:.72rem var(--mono); letter-spacing:.12em; text-transform:uppercase; color:var(--accent); border:1px solid var(--accent); border-radius:99px; padding:2px 10px; margin:3rem 0 1rem; }
+  .shot { margin:2rem 0 0; border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+  .shot img { display:block; width:100%; height:auto; }
+  .sub { color:var(--muted); font-size:.88rem; margin:.8rem 0 0; }
+  .flavors { display:grid; grid-template-columns:repeat(auto-fit,minmax(18rem,1fr)); gap:12px; margin-top:1.4rem; }
+  .flavors .card .btn { margin-top:.6rem; }
+  .flavors .card .sub { margin-top:.6rem; }
+  footer { padding:2rem 0 3rem; border-top:1px solid var(--border); color:var(--muted); font-size:.85rem; }
+  header.wrap { padding-bottom:2.5rem; }
+  header .lede { margin-bottom:.4rem; }
+  .shot-block figure { margin:0; }
+  figure.shot { margin:1.2rem auto 0; max-width:85%; }
+  figure.shot figcaption { padding:6px 12px; }
+  figure pre { background:#0b0e13; color:#d5dbe3; line-height:1.25; font-size:clamp(7px,1.15vw,11.5px); margin:.4rem 0 0; }
+  figcaption, .shot-block > p { color:var(--muted); }
+  figcaption { font-size:.88rem; margin-top:6px; }
+  code { font-family:var(--mono); }
+  main h2 { font-size:1.5rem; margin-top:0; } main h3 { margin:1.8rem 0 .4rem; font-size:1.08rem; }
+  section { scroll-margin-top:8px; } li { margin:.3rem 0; } p code, li code, td code { font-size:.88em; background:var(--surface); border:1px solid var(--border); border-radius:4px; padding:0 4px; overflow-wrap:anywhere; }
+  .toc { columns:2 18rem; padding-left:1.4rem; margin:1.6rem 0 0; } .tablewrap { overflow-x:auto; margin:.6rem 0 1.2rem; }
+  table { width:100%; border-collapse:collapse; font-size:.92rem; } th, td { text-align:left; vertical-align:top; padding:8px 10px; border-bottom:1px solid var(--border); } th { font:.75rem var(--mono); color:var(--muted); }
+  .note { border:1px solid var(--border); border-left:3px solid var(--accent-2); border-radius:8px; background:var(--surface); padding:10px 14px; margin:1rem 0 1.2rem; } .note.warn { border-left-color:#d08a3c; } .note p { margin:0; }
+  @media (max-width:640px) { nav .opt { display:none; } }
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a class="brand" href="https://tetronos.github.io/"><img src="images/icon.svg" alt="">tetronos</a>
+  <a class="opt" href="./">tetron-amttui</a>
+  <a class="opt" href="#trouble">Troubleshooting</a>
+  <a href="https://tetronos.github.io/#projects">Projects</a>
+  <a href="https://github.com/tetronos/tetron-amttui">GitHub</a>
+  <button class="tbtn" id="theme" type="button" aria-label="Toggle light and dark theme">theme</button>
+</div></nav>
+<header class="wrap">
+  <span class="beta">Howto</span>
+  <h1>Manage Intel AMT machines from <em>Linux</em>.</h1>
+  <p class="lede">From a machine that was never set up to a console, remote power and an install over the network. Every command is explained. The hardware steps were tested on an Intel NUC 13 Pro with AMT 16.1; other machines can differ.</p>
+  <p class="sub">Words in capitals such as <code>AMT_HOST</code> are placeholders. Addresses such as 192.0.2.10 are examples.</p>
+  <ol class="toc"><li><a href="#check">Does the machine have Intel AMT?</a></li><li><a href="#enable">Set up AMT in the firmware</a></li><li><a href="#software">Install the software on your computer</a></li><li><a href="#probe">Check that AMT answers</a></li><li><a href="#first">First start: add a machine</a></li><li><a href="#power">Switch the power</a></li><li><a href="#console">Use the console</a></li><li><a href="#events">Read the event log</a></li><li><a href="#iso">Start the machine from an ISO</a></li><li><a href="#netboot">Start big images: tetron-netboot</a></li><li><a href="#unattended">Install TetronOS with nobody at the machine</a></li><li><a href="#plain">The same with plain tools</a></li><li><a href="#network">Addresses that change</a></li><li><a href="#security">Keep it safe</a></li><li><a href="#trouble">Troubleshooting</a></li><li><a href="#reference">Reference</a></li></ol>
+</header>
+<main>
+<section id="check"><div class="wrap">
+<h2>1. Does the machine have Intel AMT?</h2>
+<p>Intel AMT (Active Management Technology) is part of the Management Engine, a small processor in the chipset with its own software. It has its own network connection through the same network port, so it answers while the machine is off, as long as it has power. AMT comes with Intel vPro machines: a vPro processor and chipset, and usually an Intel network chip with a name that ends in <code>LM</code>.</p>
+<p>With Linux running on the machine, these commands only read:</p>
+<pre>ls -l /dev/mei*                          # the Management Engine is visible to Linux
+cat /sys/class/mei/mei0/fw_ver           # its firmware version, e.g. 0:16.1.25.2124
+lspci -nn | grep -iE 'heci|serial|ethernet'   # package pciutils</pre>
+<p>A serial controller at <code>00:16.3</code> is the virtual serial port of AMT. It is a good sign, but no proof: Intel Standard Manageability, a smaller form without a remote screen, has it too. <code>meshcmd</code> (<a href="#software">section 3</a>) gives the real answer:</p>
+<pre>sudo meshcmd AmtInfo        # AMT or not, its version, set up or not
+sudo meshcmd AmtVersions    # the line Sku names the product</pre>
+<div class="tablewrap"><table><tr><th>Text</th><th>Meaning</th></tr><tr><td><code>AMT, Corporate</code></td><td>full AMT</td></tr><tr><td><code>ISM, Corporate</code></td><td>Intel Standard Manageability. No remote screen</td></tr><tr><td><code>pre-provisioning state</code></td><td>never set up. Not reachable over the network yet, go to section 2</td></tr><tr><td><code>activated in Admin Control Mode (ACM)</code></td><td>set up, with all functions</td></tr><tr><td><code>activated in Client Control Mode (CCM)</code></td><td>set up from the running system. Some functions ask for a code that is shown on the screen of the machine</td></tr></table></div>
+</div></section>
+<section id="enable"><div class="wrap">
+<h2>2. Set up AMT in the firmware</h2>
+<p>This is done once, with a keyboard and a screen at the machine. The menu is called MEBx (Management Engine BIOS Extension). Names and places differ between makers, so use this as a map, not as a script.</p>
+<ol>
+<li>In the BIOS setup, look for <i>Intel AMT</i>, <i>Manageability</i> or <i>vPro</i>, often below <i>Advanced</i> or <i>Security</i>, and enable it.</li>
+<li>Open MEBx. Often that is Ctrl-P during the start, or an entry in the boot menu or the BIOS setup.</li>
+<li>Log in. The password of a machine that was never set up is <code>admin</code>, and a new one is asked for at once. It needs at least 8 characters, with a capital letter, a small letter, a digit and a special character.</li>
+<li>Enable the manageability feature, and the redirection functions: <b>SOL</b> (the console) and <b>Storage Redirection</b>, also called IDE-R or USB-R (the virtual CD).</li>
+<li>Set <b>User Consent</b> to <i>None</i> if nobody will be at the machine. tetron-amttui can not enter a consent code.</li>
+<li>Keep DHCP for the network, then choose <b>Activate Network Access</b>, and leave the menu.</li>
+</ol>
+<div class="note warn"><p>The MEBx password is also the password of the network user <code>admin</code>. Whoever has it controls the machine below its operating system. Use a strong one that is used nowhere else.</p></div>
+<p>Activation from the running system also exists, with <a href="https://github.com/device-management-toolkit/rpc-go">rpc-go</a> or <code>meshcmd AmtCCM</code>. It was not tested for this howto.</p>
+</div></section>
+<section id="software"><div class="wrap">
+<h2>3. Install the software on your computer</h2>
+<p>Two machines are involved: the <b>managed machine</b> with AMT, and <b>your computer</b>, any Linux on the same network. A machine can not reach its own AMT over the network, so the commands run on your computer unless the text says otherwise.</p>
+<pre># Debian, Ubuntu, Mint
+sudo apt update &amp;&amp; sudo apt install curl openssl git xorriso</pre>
+<p><code>xorriso</code> is only needed to change or make an ISO.</p>
+<h3>meshcmd</h3>
+<p>tetron-amttui does not speak the AMT protocols for console and CD itself. It uses <code>meshcmd</code>, a command line program of the <a href="https://github.com/Ylianst/MeshCentral">MeshCentral</a> project (Apache-2.0). Distributions do not package it. Download it from the public server of the project:</p>
+<pre>curl -fL -o meshcmd 'https://alt.meshcentral.com/meshagents?meshcmd=6'
+file meshcmd                                  # must say: ELF 64-bit LSB executable, x86-64
+sha256sum meshcmd                             # write it down
+sudo install -m 755 meshcmd /usr/local/bin/
+meshcmd                                       # prints its version and its actions</pre>
+<ul>
+<li><code>-f</code> makes curl fail on an error page instead of saving it as a program, <code>-L</code> follows redirects. Keep the quotes, because <code>?</code> is special in some shells.</li>
+<li><code>6</code> means Linux on x86-64. <code>26</code> is Linux on ARM64.</li>
+<li>No checksum or signature is published for this file, so HTTPS is the only protection. tetron-amttui was tested with version 1.2.5, SHA-256 <code>e2020878557cd6e6663c1681ac7d1bf7b424c946c664f966da6df2bd78551eed</code>, and tells you when it finds another file.</li>
+</ul>
+<h3>tetron-amttui</h3>
+<p>Needs Rust 1.91 or newer, for example from <a href="https://rustup.rs/">rustup.rs</a>.</p>
+<pre>git clone https://github.com/tetronos/tetron-amttui
+cd tetron-amttui
+cargo build --release
+sudo install -m 755 target/release/tetron-amttui /usr/local/bin/
+tetron-amttui --version</pre>
+<p>If <code>meshcmd</code> is not in the <code>PATH</code>, give its place with <code>--meshcmd FILE</code>.</p>
+</div></section>
+<section id="probe"><div class="wrap">
+<h2>4. Check that AMT answers</h2>
+<p>In the commands below, replace <code>AMT_HOST</code> with the address of the managed machine. If you do not know it, let tetron-amttui scan (<a href="#first">section 5</a>).</p>
+<pre>for p in 16992 16993 16994 16995; do
+  timeout 3 bash -c "echo > /dev/tcp/AMT_HOST/$p" 2>/dev/null &amp;&amp; echo "$p open" || echo "$p closed"
+done</pre>
+<div class="tablewrap"><table><tr><th>Port</th><th>Use</th></tr><tr><td>16992, 16993</td><td>requests and the built-in web page. 16993 is encrypted (TLS)</td></tr><tr><td>16994, 16995</td><td>console, virtual CD and remote screen. 16995 is encrypted</td></tr></table></div>
+<p>On newer machines only 16993 and 16995 are open. That is good, and it means that old tools without TLS do not work.</p>
+<h3>The certificate</h3>
+<p>AMT normally has a certificate it signed itself, so no authority can vouch for it. Read its fingerprint once on a network that you trust, and compare it later:</p>
+<pre>echo | openssl s_client -connect AMT_HOST:16993 -legacy_server_connect 2>/dev/null \
+  | openssl x509 -noout -subject -dates -fingerprint -sha256</pre>
+<p><code>-legacy_server_connect</code> is needed because AMT lacks a newer TLS extension that OpenSSL 3 insists on. Without it the error is <code>unsafe legacy renegotiation disabled</code>.</p>
+</div></section>
+<section id="first"><div class="wrap">
+<h2>5. First start: add a machine</h2>
+<pre>tetron-amttui</pre>
+<p>It starts on an empty list and contacts nothing. Every entry in the bottom row can be clicked or typed.</p>
+<ol>
+<li>Press <code>s</code> and enter your network, for example <code>192.0.2.0/24</code>. Every address is asked whether it is Intel AMT. No password is sent. Only scan a network that is yours.</li>
+<li>Choose a machine and press Enter. Or press <code>a</code> to type everything yourself.</li>
+<li>Give it a short name, and the password or the path of a password file.</li>
+<li>Compare the certificate with the fingerprint from section 4, and press <code>y</code>. From now on the password is only sent to a machine that shows this certificate.</li>
+<li>Press Enter on the machine to connect. <code>D</code> disconnects.</li>
+</ol>
+<figure class="shot"><img src="images/machines.png" alt="Machines screen with three machines in the list" width="1440" height="816" loading="lazy"><figcaption>The list of machines. Nothing is contacted until you connect.</figcaption></figure>
+<h3>The files</h3>
+<p>The list is <code>~/.config/tetron-amttui/hosts.toml</code>. It can also be written by hand:</p>
+<pre>[[host]]
+name = "lab-nuc"
+address = "192.0.2.10"           # or several: ["192.0.2.10", "192.0.2.11"]
+user = "admin"                   # optional, admin if missing
+pass_file = "~/.config/tetron-amttui/lab-nuc.pw"
+fingerprint = "AB:CD:..."        # SHA-256 of the certificate
+# tls = false                    # only for old machines without encryption</pre>
+<p>The password is the first line of its own file. Both files must be readable only by you, or they are refused. This way the password does not end up in the history of your shell:</p>
+<pre>umask 077
+mkdir -p ~/.config/tetron-amttui
+read -rs P; printf '%s\n' "$P" > ~/.config/tetron-amttui/lab-nuc.pw; unset P
+chmod 600 ~/.config/tetron-amttui/hosts.toml</pre>
+<p><code>umask 077</code> makes new files private. <code>read -rs</code> waits for you to type the password and Enter, without showing it.</p>
+</div></section>
+<section id="power"><div class="wrap">
+<h2>6. Switch the power</h2>
+<p>The program starts read-only. <code>u</code> unlocks changes, <code>p</code> opens the power menu, and <code>y</code> confirms. Enter alone never confirms. After 15 minutes without a key it locks again (<code>--relock</code>).</p>
+<figure class="shot"><img src="images/power.png" alt="Power menu with on, off, cycle, reset, and the choice for the next start" width="1440" height="816" loading="lazy"><figcaption>The power menu. The choice for the next start is used once.</figcaption></figure>
+<ul>
+<li>Off, cycle and reset are <b>hard</b>: the system gets no chance to write its data. If it still answers, use <code>sudo poweroff</code> inside it.</li>
+<li><b>normal, boot menu on console</b> tells the firmware to turn on the AMT serial port during the start. Without it the boot loader may be invisible on the console.</li>
+<li><b>BIOS setup</b> is often graphical and then does not appear on a text console.</li>
+<li>AMT may refuse a change for a minute or more while a console or a virtual CD is open or was just closed. The program tries again, but not for ever.</li>
+</ul>
+<p>Every change is written to <code>~/.local/state/tetron-amttui/audit.log</code>.</p>
+</div></section>
+<section id="console"><div class="wrap">
+<h2>7. Use the console</h2>
+<p><code>o</code> opens the console. After <code>u</code>, Enter turns typing on. While you type, <code>Ctrl-]</code> is the command key:</p>
+<div class="tablewrap"><table><tr><th>Keys</th><th>Action</th></tr><tr><td><code>Ctrl-]</code> <code>.</code></td><td>stop typing</td></tr><tr><td><code>Ctrl-]</code> <code>z</code></td><td>zoom</td></tr><tr><td><code>Ctrl-]</code> <code>p</code></td><td>power menu</td></tr><tr><td><code>Ctrl-]</code> twice</td><td>send Ctrl-] to the machine</td></tr></table></div><figure class="shot"><img src="images/console.png" alt="Console with the last start messages of a Linux system and its login prompt" width="1440" height="816" loading="lazy"><figcaption>The console of a Linux machine after its start.</figcaption></figure>
+<h3>Make Linux use the AMT serial port</h3>
+<p>The console shows only what the system writes to the virtual serial port. Set this up once on the managed machine. First find the port:</p>
+<pre>sudo dmesg | grep -E '00:16.3|ttyS[0-9]+ at'
+# 0000:00:16.3: ttyS4 at I/O 0x30a0 (irq = 19, base_baud = 115200) is a 16550A</pre>
+<p>Note the name (here <code>ttyS4</code>) and the I/O address (here <code>0x30a0</code>). Both differ between machines, and the name can change with the kernel options. Use your own values below.</p>
+<p>For GRUB on Debian and Ubuntu, make a backup and edit the settings:</p>
+<pre>sudo cp -a /etc/default/grub /etc/default/grub.bak
+sudoedit /etc/default/grub</pre>
+<pre>GRUB_CMDLINE_LINUX_DEFAULT="console=tty0 console=ttyS4,115200n8"
+GRUB_TERMINAL="console serial"
+GRUB_SERIAL_COMMAND="serial --port=0x30a0 --speed=115200 --word=8 --parity=no --stop=1"</pre>
+<ul>
+<li>Kernel messages go to every <code>console=</code>. The last one is the main console.</li>
+<li><code>GRUB_TERMINAL</code> shows the boot menu on the screen and on the serial port.</li>
+<li>Use <code>--port</code> with the address. <code>--unit</code> means the old COM ports and is wrong here.</li>
+</ul>
+<pre>sudo update-grub                                    # write the new boot settings
+sudo systemctl enable --now serial-getty@ttyS4      # login prompt on the port</pre>
+<p>Restart once. A quick test without a restart, with the console open, as root on the managed machine:</p>
+<pre>sudo sh -c 'exec 3&lt;>/dev/ttyS4; stty -F /dev/ttyS4 115200 raw -crtscts clocal -hupcl
+            printf "hello\r\n" >&3; sleep 2'</pre>
+<p>Only one console can be open on a machine at a time. References: <a href="https://wiki.debian.org/AMT/SerialOverLan">Debian wiki</a>, <a href="https://docs.kernel.org/admin-guide/serial-console.html">kernel documentation</a>, <a href="https://www.gnu.org/software/grub/manual/grub/html_node/serial.html">GRUB manual</a>.</p>
+</div></section>
+<section id="events"><div class="wrap">
+<h2>8. Read the event log</h2>
+<p><code>v</code> shows what AMT recorded: starts, hardware messages, failed logins. <code>/</code> filters, and <code>e</code> saves the list as text in <code>~/.local/state/tetron-amttui/exports</code>.</p>
+<figure class="shot"><img src="images/events.png" alt="Events screen with start and firmware messages" width="1440" height="816" loading="lazy"><figcaption>Events screen.</figcaption></figure>
+<p>A message like <i>Authentication failed N times. The system may be under attack</i> can come from a single wrong password. In a test, N was much higher than the number of wrong tries.</p>
+</div></section>
+<section id="iso"><div class="wrap">
+<h2>9. Start the machine from an ISO</h2>
+<p>AMT can show a file on your computer to the managed machine as a CD. The protocol is called IDE-R.</p>
+<pre>tetron-amttui boot lab-nuc IMAGE.iso                # the machine must be off
+tetron-amttui boot lab-nuc IMAGE.iso --power-off    # turn it off HARD first if it is on</pre>
+<p>In the program, <code>b</code> opens the Media screen: <code>f</code> chooses an image, Enter starts from it, <code>x</code> detaches it.</p>
+<figure class="shot"><img src="images/media.png" alt="Media screen with a chosen image" width="1440" height="816" loading="lazy"><figcaption>Media screen.</figcaption></figure><div class="note warn"><p>Do not detach the image while the machine is still reading it. The system can hang, and on the test machine AMT then stopped answering as well, until the machine was switched off. Wait for the login, or power the machine off first.</p></div>
+<ul>
+<li><b>Speed:</b> about 400 KB/s. 70 MB take 3 minutes, 1 GB takes 40.</li>
+<li><b>Size:</b> an image of 2 GiB or more never starts, because <code>meshcmd</code> counts its sectors wrong. tetron-amttui refuses it.</li>
+<li><b>Second drive:</b> keep the blank floppy. Without it Linux resets the virtual drives again and again.</li>
+<li><b>Nothing read:</b> if the read counter stays at 0 MB, the machine started from something else.</li>
+</ul>
+<h3>Show the start on the console</h3>
+<p>Most images only use the screen. This makes a copy of a Linux ISO that uses the serial port as well. Alpine is the example. Its boot menu is <code>/boot/grub/grub.cfg</code>:</p>
+<pre>xorriso -osirrox on -indev IMAGE.iso -extract /boot/grub/grub.cfg grub.cfg &amp;&amp; chmod u+w grub.cfg</pre>
+<p>Put these lines at the top of <code>grub.cfg</code>, and add <code>console=tty0 console=ttyS4,115200n8</code> to each line that starts with <code>linux</code>:</p>
+<pre>serial --port=0x30a0 --speed=115200 --word=8 --parity=no --stop=1
+terminal_input serial console
+terminal_output serial console</pre>
+<pre>xorriso -indev IMAGE.iso -outdev IMAGE-serial.iso \
+        -map grub.cfg /boot/grub/grub.cfg -boot_image any replay</pre>
+<p><code>-map</code> replaces one file in the copy, and <code>-boot_image any replay</code> keeps the way the original starts. Other distributions may keep the menu in another place.</p>
+</div></section>
+<section id="netboot"><div class="wrap">
+<h2>10. Start big images: tetron-netboot</h2>
+<p><a href="https://github.com/tetronos/tetron-netboot">tetron-netboot</a> takes a full ISO and makes a small one that holds only the boot loader, the kernel and the initrd. The started system loads the rest from your computer over HTTP, directly out of the full ISO.</p>
+<pre>git clone https://github.com/tetronos/tetron-netboot
+cd tetron-netboot &amp;&amp; cargo build --release
+target/release/tetron-netboot run --iso FULL.iso --out small.iso --tty ttyS4 --ioport 0x30a0</pre>
+<p>Leave it running. In a second terminal:</p>
+<pre>tetron-amttui boot lab-nuc small.iso</pre>
+<p>The default profile is for the TetronOS live system. <code>--profile ubuntu-server</code> and <code>--profile alpine-virt</code> exist too, and were tested in a virtual machine only. Ubuntu Server loads its whole ISO into memory and needs 10 GB of it.</p>
+<ul>
+<li>The managed machine must reach port 8931 of your computer. Open it in your firewall if there is one.</li>
+<li>It is plain HTTP, so use it only on a network that you trust.</li>
+<li>With an open AMT session the network link of the test machine ran at 10 Mbps. 474 MB took about 7 minutes.</li>
+</ul>
+</div></section>
+<section id="unattended"><div class="wrap">
+<h2>11. Install TetronOS with nobody at the machine</h2>
+<div class="note warn"><p>This <b>erases a disk</b> of the managed machine. It needs a TetronOS image that contains <code>tetronos-install-unattended</code>. <b>TetronOS 0.16.0 does not have it yet</b>; it comes with a later release.</p></div>
+<p>The command <code>tetronos-install-remote</code> from <a href="https://github.com/tetronos/tetronos-install">tetronos-install</a> joins the steps above. The answers are in a file:</p>
+<pre>version = 1
+
+[machine]
+hostname = "lab-nuc"               # optional
+
+[disk]                             # ERASED. Exactly one disk must match
+model = "DISK MODEL"               # model, serial or both
+serial = "SERIAL NUMBER"
+
+[user]
+name = "alex"
+password_hash = "$6$..."           # from: openssl passwd -6
+ssh_keys = ["ssh-ed25519 ..."]     # optional
+
+[tetron]
+invite = "..."                     # optional, joins this network at the first start</pre>
+<p>The Info screen of tetron-amttui shows the disk model. Inside a running Linux, <code>lsblk -d -o NAME,MODEL,SERIAL,SIZE</code> shows both. Keep the file private with <code>chmod 600 install.toml</code>.</p>
+<pre>git clone https://github.com/tetronos/tetronos-install
+export PATH="$PATH:$HOME/tetron-netboot/target/release"    # where tetron-netboot was built
+tetronos-install/scripts/tetronos-install-remote --iso TETRONOS.iso --config install.toml \
+    --amt lab-nuc --tty ttyS4 --ioport 0x30a0</pre>
+<ol>
+<li>It shows which disk will be erased and waits for the word <code>yes</code>.</li>
+<li>The machine is <b>powered off hard</b> and starts from a small ISO.</li>
+<li>It checks the answers, the disk and the download. If something is wrong, the disk stays as it was.</li>
+<li>The ISO is detached. Only then the machine gets the permission to erase the disk, and only once.</li>
+<li>It installs, restarts, and the command ends when the new system answers over SSH.</li>
+</ol>
+<p>On the test machine this took 12 minutes, 7 of them for the download. A new install has a new SSH host key: <code>ssh-keygen -R ADDRESS</code> removes the old one from your list.</p>
+</div></section>
+<section id="plain"><div class="wrap">
+<h2>12. The same with plain tools</h2>
+<p>Useful in scripts, and to find out which part fails.</p>
+<h3>Version, without a password</h3>
+<pre>cat > ossl_legacy.cnf &lt;&lt;'EOF'
+openssl_conf = c
+[c]
+ssl_conf = s
+[s]
+system_default = d
+[d]
+Options = UnsafeLegacyServerConnect
+EOF
+OPENSSL_CONF=ossl_legacy.cnf curl -sk -X POST -D - -o /dev/null https://AMT_HOST:16993/wsman
+# Server: Intel(R) Active Management Technology 16.1.25.2124</pre>
+<p>The small file allows the TLS connection for curl, like the openssl option in section 4. <code>-k</code> accepts the certificate without a check, so compare the fingerprint before you send a password.</p>
+<h3>meshcmd without the password in the process list</h3>
+<p><code>meshcmd</code> takes <code>--password</code>, but then every user of your computer can see it in <code>ps</code>. An action file avoids that. <code>PASSWORD_FILE</code> holds the password:</p>
+<pre>umask 077; d=$(mktemp -d)
+python3 -c 'import json,sys; json.dump({"action":"amtpower","hostname":sys.argv[1],"username":"admin","password":open(sys.argv[2]).readline().strip(),"tls":True}, open(sys.argv[3],"w"))' \
+    AMT_HOST PASSWORD_FILE "$d/a.json"
+meshcmd --actionfile "$d/a.json"      # Current power state: Power on
+rm -r "$d"</pre>
+<ul>
+<li>Other actions: <code>amtterm</code> (console), <code>amteventlog</code>, <code>amtfeatures</code>, <code>amtnetwork</code>.</li>
+<li><code>Error, status 600.</code> can mean a wrong password, a closed port or no answer at all.</li>
+<li>Some actions end with exit code 1 although they worked. Look at the text.</li>
+<li>Never share the output of <code>--debug</code>: it contains the password.</li>
+</ul>
+<p>AMT itself speaks WS-Management, XML over HTTPS at <code>/wsman</code>. All classes are in the <a href="https://software.intel.com/sites/manageability/AMT_Implementation_and_Reference_Guide/default.htm">Intel AMT reference guide</a>.</p>
+</div></section>
+<section id="network"><div class="wrap">
+<h2>13. Addresses that change</h2>
+<p>AMT and the operating system share one network port, but each asks the DHCP server for an address. Depending on the server they get the same address or two different ones. AMT can also move to another address during a restart. That is normal.</p>
+<ul>
+<li>tetron-amttui recognises the machine by its certificate and looks for it at its other known addresses.</li>
+<li>If you know both addresses, put both in the list: <code>address = ["192.0.2.10", "192.0.2.11"]</code>.</li>
+<li>After a power change AMT is often away for up to a minute. Wait before you search for a fault.</li>
+<li>To get one fixed address, make a reservation on your router for the MAC address. Some systems identify themselves with something else than the MAC; with netplan, <code>dhcp-identifier: mac</code> changes that.</li>
+</ul>
+</div></section>
+<section id="security"><div class="wrap">
+<h2>14. Keep it safe</h2>
+<ul>
+<li><b>Never open the AMT ports to the internet.</b> AMT works below the operating system, so its firewall does not protect it. Put managed machines in their own network or VLAN if you can.</li>
+<li><b>From outside,</b> reach it through a VPN such as <a href="https://tetronos.github.io/tetron/">tetron</a>: run tetron-amttui over SSH on a computer inside that network.</li>
+<li><b>Update the firmware.</b> Old AMT versions have known holes, and fixes come with the BIOS updates of the maker.</li>
+<li><b>Change the default password</b> also on machines where you do not use AMT, or turn it off in the BIOS setup. Anybody at the keyboard could set it up.</li>
+<li><b>A changed certificate</b> is normal after AMT was reset or set up again. Otherwise find out why, before you accept the new one with <code>c</code>.</li>
+</ul>
+</div></section>
+<section id="trouble"><div class="wrap">
+<h2>15. Troubleshooting</h2>
+<div class="tablewrap"><table><tr><th>Problem</th><th>What to do</th></tr><tr><td>AMT does not answer</td><td>Check cable and power. Wait a minute after a restart. Scan again with <code>s</code>, its address may have changed. Laptops often have AMT only on the cable, not on Wi-Fi</td></tr><tr><td>It does not answer from the machine itself</td><td>Normal. Use another computer</td></tr><tr><td><code>unsafe legacy renegotiation disabled</code></td><td>See the certificate part of section 4</td></tr><tr><td>Certificate is not the saved one</td><td>Another machine has this address now, or AMT was set up again</td></tr><tr><td>Console stays empty</td><td>Press Enter after turning typing on. Check the port name and <code>console=</code> from section 7. The system may write only to the screen</td></tr><tr><td>No boot menu on the console</td><td>Choose "normal, boot menu on console" in the power menu, and check the I/O address in GRUB</td></tr><tr><td>Console is busy</td><td>Another program has it open. Only one is possible</td></tr><tr><td>Power change is refused</td><td>Close the console and the virtual CD, wait a minute, try again</td></tr><tr><td>Machine ignores the ISO</td><td>Is the read counter at 0 MB? Check that storage redirection is on in MEBx and the image is smaller than 2 GiB</td></tr><tr><td>Network of the machine is slow</td><td>An open AMT session can lower the link to 10 Mbps. Close the console and the CD, then restart the link: <code>sudo ip link set IFACE down; sleep 3; sudo ip link set IFACE up</code>. Do this at the machine or in one line, because it cuts your SSH connection</td></tr><tr><td>Note that meshcmd was not tested</td><td>Another version than 1.2.5. It may work, only nobody tried</td></tr></table></div>
+<p>Nothing helps? <a href="https://github.com/tetronos/tetron-amttui/issues">Open an issue</a> with the AMT version and the model. Remove passwords, addresses and serial numbers first.</p>
+</div></section>
+<section id="reference"><div class="wrap">
+<h2>16. Reference</h2>
+<div class="tablewrap"><table><tr><th>Key</th><th>Action</th></tr><tr><td><code>Enter</code>, <code>1</code> to <code>9</code></td><td>connect to a machine</td></tr><tr><td><code>m i o b v</code></td><td>Machines, Info, Console, Media, Events</td></tr><tr><td><code>p</code></td><td>power menu</td></tr><tr><td><code>u</code></td><td>unlock or lock changes</td></tr><tr><td><code>r</code></td><td>read everything again</td></tr><tr><td><code>c</code></td><td>certificate</td></tr><tr><td><code>a E x</code></td><td>add, edit, remove a machine</td></tr><tr><td><code>s</code></td><td>scan a network</td></tr><tr><td><code>/</code> and <code>e</code></td><td>filter and export</td></tr><tr><td><code>D</code></td><td>disconnect</td></tr><tr><td><code>?</code> and <code>q</code></td><td>help and quit</td></tr></table></div><div class="tablewrap"><table><tr><th>Option</th><th>Meaning</th></tr><tr><td><code>--hosts FILE</code></td><td>another list of machines</td></tr><tr><td><code>--refresh SECONDS</code></td><td>how often the power state is read (default 15, 0 only on request)</td></tr><tr><td><code>--relock MINUTES</code></td><td>lock changes after this idle time (default 15, 0 never)</td></tr><tr><td><code>--console-size CxR</code></td><td>size of the console (default 100x31)</td></tr><tr><td><code>--scrollback N</code></td><td>console lines that are kept (default 50000)</td></tr><tr><td><code>--prefix CHAR</code></td><td>another command key for the console</td></tr><tr><td><code>--export-dir DIR</code></td><td>where exported screens go</td></tr><tr><td><code>--meshcmd FILE</code>, <code>--curl FILE</code></td><td>programs to use</td></tr></table></div>
+<h3>More to read</h3>
+<ul>
+<li><a href="https://software.intel.com/sites/manageability/AMT_Implementation_and_Reference_Guide/default.htm">Intel AMT Implementation and Reference Guide</a></li>
+<li><a href="https://github.com/Ylianst/MeshCentral">MeshCentral</a>, a full management server, and <a href="https://github.com/Ylianst/MeshCommander">MeshCommander</a>, a graphical AMT console. Both also have the remote screen</li>
+<li><a href="https://device-management-toolkit.github.io/docs/">Device Management Toolkit</a>, for many machines</li>
+<li><a href="https://tetronos.github.io/tetron-bmctui/">tetron-bmctui</a>, the same idea for servers with a BMC (IPMI)</li>
+</ul>
+</div></section>
+</main>
+<footer><div class="wrap">Open source under the <a href="https://github.com/tetronos/tetron-amttui/blob/main/LICENSE">MPL-2.0</a> license. <a href="https://github.com/tetronos/tetron-amttui/issues">Report a problem</a>. Back to <a href="https://tetronos.github.io/">tetronos</a>. Intel, vPro and Intel AMT are trademarks of Intel Corporation; this project is not affiliated with Intel.</div></footer>
+<script>
+document.getElementById("theme").addEventListener("click", function () {
+  var r = document.documentElement, cur = r.getAttribute("data-theme");
+  if (!cur) cur = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  var next = cur === "light" ? "dark" : "light";
+  r.setAttribute("data-theme", next);
+  try { localStorage.setItem("theme", next); } catch (e) {}
+});
+</script>
+</body>
+</html>
