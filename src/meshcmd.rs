@@ -13,6 +13,7 @@
 use crate::proc::{self, Failed, PrivateDir};
 use std::path::{Path, PathBuf};
 use std::fs::File;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -23,8 +24,61 @@ const TESTED: [(&str, &str); 2] = [
     ("1.2.5 aarch64", "ae68c693ee1b3c133550bde8a9d2f7abd8a25ea50234a54a362b66e26cbef470"),
 ];
 
+/// Said when there is no `meshcmd` at all.
+pub const MISSING: &str = "the program meshcmd is missing. It makes the connections to Intel AMT.";
+
 /// Where our own package puts it.
 const OWN_FOLDER: &str = "/usr/lib/tetron-amttui";
+
+/// The tested file for this kind of computer: name of the download and SHA-256.
+/// It belongs to the release of this program, so both always fit together.
+fn own_copy() -> Option<(String, &'static str)> {
+    let i = match std::env::consts::ARCH {
+        "x86_64" => 0,
+        "aarch64" => 1,
+        _ => return None,
+    };
+    let (version, file) = (env!("CARGO_PKG_VERSION"), std::env::consts::ARCH);
+    Some((format!("https://github.com/tetronos/tetron-amttui/releases/download/v{version}/meshcmd-1.2.5-linux-{file}"), TESTED[i].1))
+}
+
+/// Where a downloaded copy is kept, or `None` without a home folder.
+fn data_folder() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        Some(p) if p.is_absolute() => p,
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".local/share"),
+    };
+    Some(base.join("tetron-amttui")).filter(|p| p.is_absolute())
+}
+
+/// Download the tested `meshcmd` for this computer into the folder of the user.
+pub fn download(curl: &str) -> Result<Tool, String> {
+    let (url, sum) = own_copy().ok_or("there is no tested meshcmd for this kind of computer")?;
+    fetch(curl, &url, sum, &data_folder().ok_or("no HOME")?)
+}
+
+/// Get `url` as `folder/meshcmd`. The file only gets this name, and the right
+/// to be started, after its checksum was found right.
+fn fetch(curl: &str, url: &str, sum: &str, folder: &Path) -> Result<Tool, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let (part, path) = (folder.join(format!("meshcmd.{}.part", std::process::id())), folder.join("meshcmd"));
+    let get = || {
+        let o = proc::run(Command::new(curl).args(["-fsSL", "--retry", "2", "-o"]).arg(&part).arg(url), b"", Duration::from_secs(300))
+            .map_err(|e| format!("{curl}: {e:?}"))?;
+        if o.code != Some(0) {
+            return Err(format!("{url}: {}", o.err.trim()));
+        }
+        if checksum(&part)? != sum {
+            return Err(format!("{url}: wrong checksum, the file was not kept"));
+        }
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).and_then(|()| std::fs::rename(&part, &path)).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let done = get();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done.map(|()| Tool { path })
+}
 
 /// A `meshcmd` file that was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +86,8 @@ pub struct Tool {
     pub path: PathBuf,
 }
 
-/// Find `meshcmd`: the given path, then our own folder, then the PATH.
+/// Find `meshcmd`: the given path, then the folder of our package, then a copy
+/// that was downloaded before, then the PATH.
 pub fn locate(given: Option<&Path>) -> Result<Tool, String> {
     // A path the user gave is used or refused, never silently replaced.
     if let Some(p) = given {
@@ -42,26 +97,33 @@ pub fn locate(given: Option<&Path>) -> Result<Tool, String> {
     }
     let from_path = std::env::var_os("PATH").unwrap_or_default();
     std::iter::once(PathBuf::from(OWN_FOLDER))
+        .chain(data_folder())
         // An empty or relative PATH entry means "the current folder", which is
         // not a safe place to take a program from that gets a password.
         .chain(std::env::split_paths(&from_path).filter(|d| d.is_absolute()))
         .map(|d| d.join("meshcmd"))
         .find(|p| p.is_file())
         .map(|path| Tool { path })
-        .ok_or_else(|| "the program meshcmd is missing. It makes the connections to AMT and is a separate download:\nhttps://tetronos.github.io/tetron-amttui/howto.html#software\n(looked in /usr/lib/tetron-amttui and the PATH)".into())
+        .ok_or_else(|| MISSING.into())
 }
 
 /// The name of the tested version this file is, or `None` for any other file.
 /// The checksum is used because it costs less than starting it, and because it
 /// also notices a changed file that still says the same version.
 pub fn tested_version(tool: &Tool) -> Result<Option<&'static str>, String> {
-    let o = proc::run(Command::new("openssl").args(["dgst", "-sha256", "-r"]).arg(&tool.path), b"", Duration::from_secs(10))
+    let sum = checksum(&tool.path)?;
+    Ok(TESTED.iter().find(|(_, want)| *want == sum).map(|(name, _)| *name))
+}
+
+/// The SHA-256 of a file, in small hexadecimal digits.
+fn checksum(path: &Path) -> Result<String, String> {
+    let o = proc::run(Command::new("openssl").args(["dgst", "-sha256", "-r"]).arg(path), b"", Duration::from_secs(10))
         .map_err(|e| format!("{e:?}"))?;
     let sum = o.out.split_whitespace().next().unwrap_or_default();
     if o.code != Some(0) || sum.len() != 64 {
-        return Err(format!("no checksum for {}: {}", tool.path.display(), o.err.trim()));
+        return Err(format!("no checksum for {}: {}", path.display(), o.err.trim()));
     }
-    Ok(TESTED.iter().find(|(_, want)| *want == sum).map(|(name, _)| *name))
+    Ok(sum.into())
 }
 
 /// What it can be asked to do.
@@ -250,6 +312,22 @@ mod tests {
         assert_eq!(ask("status600", Action::Power, 5000), Ok(Reply::Unclear));
         assert_eq!(ask("silent", Action::Power, 5000), Ok(Reply::Unclear));
         assert!(matches!(ask("hang", Action::Power, 300), Err(Failed::TimeLimit(_))));
+    }
+
+    #[test]
+    fn a_download_is_only_kept_with_the_right_checksum() {
+        let dir = PrivateDir::new().unwrap();
+        let from = dir.write("source", b"#!/bin/sh\n").unwrap();
+        let (url, to) = (format!("file://{}", from.display()), dir.path().join("a/b"));
+        let left = || std::fs::read_dir(&to).unwrap().count();
+        assert!(fetch("curl", &url, TESTED[0].1, &to).unwrap_err().contains("wrong checksum"));
+        assert_eq!(left(), 0);
+        assert!(fetch("curl", "file:///no/such/file", TESTED[0].1, &to).is_err());
+        let tool = fetch("curl", &url, &checksum(&from).unwrap(), &to).unwrap();
+        assert_eq!((left(), tool.path.metadata().unwrap().permissions().mode() & 0o777), (1, 0o755));
+        // A bad download later does not harm the good copy.
+        assert!(fetch("curl", &url, TESTED[0].1, &to).is_err());
+        assert_eq!(checksum(&tool.path), checksum(&from));
     }
 
     #[test]

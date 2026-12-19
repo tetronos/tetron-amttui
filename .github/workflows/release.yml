@@ -29,6 +29,12 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: tetron-amttui ${{ github.ref_name }}
           generate_release_notes: true
+      - name: Licenses of the meshcmd files of this release
+        run: cp packaging/meshcmd/LICENSES.txt meshcmd-LICENSES.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: meshcmd-LICENSES.txt
 
   build:
     needs: create-release
@@ -57,6 +63,11 @@ jobs:
         run: |
           cp target/release/tetron-amttui ${{ matrix.name }}
           sha256sum ${{ matrix.name }} > ${{ matrix.name }}.sha256
+      # The program downloads this file if it was not installed from the .deb (src/meshcmd.rs).
+      - name: Make meshcmd from its published files
+        run: |
+          python3 packaging/meshcmd/build.py "$(uname -m)" packaging/meshcmd/out/meshcmd
+          cp packaging/meshcmd/out/meshcmd "meshcmd-1.2.5-linux-$(uname -m)"
       - name: Build .deb
         id: deb
         uses: tetronos/tetron-packaging@459a94fde059eee6ae5fece01b21d8199f4cfcc3
@@ -73,5 +84,6 @@ jobs:
           files: |
             ${{ matrix.name }}
             ${{ matrix.name }}.sha256
+            meshcmd-1.2.5-linux-*
             ${{ steps.deb.outputs.deb }}
             ${{ steps.deb.outputs.sha256 }}

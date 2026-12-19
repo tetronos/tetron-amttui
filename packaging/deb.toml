@@ -5,10 +5,9 @@ name = "tetron-amttui"
 description = "Terminal UI for Intel AMT (vPro) machines"
 long_description = """
 Text console, power control, event log and start from an ISO for machines
-with Intel AMT, over the network, with mouse and keyboard. It needs the
-program meshcmd, which is not in Debian or Ubuntu: see
-https://tetronos.github.io/tetron-amttui/howto.html#software
-Early development."""
+with Intel AMT, over the network, with mouse and keyboard. It contains the
+program meshcmd 1.2.5 of the MeshCentral project (Apache-2.0), which makes
+the connections. Early development."""
 section = "admin"
 license = "MPL-2.0"
 homepage = "https://github.com/tetronos/tetron-amttui"
@@ -19,3 +18,14 @@ smoke = "tetron-amttui --version"
 src = "binary"
 dst = "usr/bin/tetron-amttui"
 mode = "0755"
+
+# Made by packaging/meshcmd/build.py. Not in the PATH, it belongs to this program.
+[[files]]
+src = "meshcmd/out/meshcmd"
+dst = "usr/lib/tetron-amttui/meshcmd"
+mode = "0755"
+
+[[files]]
+src = "meshcmd/LICENSES.txt"
+dst = "usr/share/doc/tetron-amttui/meshcmd-LICENSES.txt"
+mode = "0644"

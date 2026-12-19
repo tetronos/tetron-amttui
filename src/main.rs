@@ -10,7 +10,7 @@ mod ui;
 use app::{App, Options};
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::{cursor, execute, queue, terminal};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -101,9 +101,32 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
     let list = list.ok_or("no HOME, use --hosts")?;
     // No list is normal at the first start. A list that was named must exist.
     let machines = if given || list.exists() { hosts::load(&list)? } else { vec![] };
-    let tools = Tools { meshcmd: meshcmd::locate(tool.as_deref()).map_err(|e| format!("{e}\nAnother place is given with --meshcmd FILE."))?, curl };
+    let meshcmd = match meshcmd::locate(tool.as_deref()) {
+        Err(e) if e == meshcmd::MISSING => offer_download(&curl)?,
+        found => found?,
+    };
+    let tools = Tools { meshcmd, curl };
     let relock = (relock > 0).then(|| Duration::from_secs(relock * 60));
     Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix }, job))
+}
+
+/// `meshcmd` is missing: offer to get it. Our Debian package brings it along,
+/// so this is for other ways to install.
+fn offer_download(curl: &str) -> Result<meshcmd::Tool, String> {
+    let help = "Get it as described in https://tetronos.github.io/tetron-amttui/howto.html#software or give its place with --meshcmd FILE.";
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(format!("{}\n{help}", meshcmd::MISSING));
+    }
+    eprint!("{}\nDownload the tested version now (5 MB, the checksum is checked)? [Y/n] ", meshcmd::MISSING);
+    let mut answer = String::new();
+    // 0 bytes is the end of the input, not an Enter.
+    let n = io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+    if n == 0 || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes") {
+        return Err(help.into());
+    }
+    let tool = meshcmd::download(curl).map_err(|e| format!("{e}\n{help}"))?;
+    eprintln!("saved as {}", tool.path.display());
+    Ok(tool)
 }
 
 /// `100x31` as columns and rows.
