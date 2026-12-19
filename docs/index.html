@@ -73,7 +73,7 @@
 <header class="wrap">
   <span class="beta">Early development</span>
   <h1>Your vPro machines, in the <em>terminal</em>.</h1>
-  <p class="lede">Many business PCs, laptops and NUCs have Intel AMT, a small computer inside that answers on the network even when the machine is off or its system is broken. tetron-amttui uses it to show the text console, switch the power, read the event log and start the machine from an ISO. Part of the tetron suite; works without tetron.</p>
+  <p class="lede">Many business PCs, laptops and NUCs have Intel AMT, a small computer inside that answers on the network even when the machine is off or its system is broken. tetron-amttui uses it to show the text console, switch the power, read the event log and start the machine from an ISO. For system administrators. Part of the tetron suite; works without tetron.</p>
   <a class="btn" href="#install">Install</a><a class="btn ghost" href="howto.html">Read the howto</a><a class="btn ghost" href="https://github.com/tetronos/tetron-amttui">tetron-amttui on GitHub</a>
   <figure class="shot"><img src="images/info.png" alt="Info screen: power state, AMT version, model, BIOS, CPU, memory, disk and last events of a machine" width="1440" height="816" loading="lazy"><figcaption>Info screen: what the machine is, and what it did last. Example data.</figcaption></figure>
 </header>
@@ -99,6 +99,11 @@
 <p>Pick an ISO, and the machine is powered off, gets it as a CD and starts from it. The same works without the screens: <code>tetron-amttui boot NAME IMAGE.iso</code>.</p>
 <figure class="shot"><img src="images/media.png" alt="Media screen with a chosen ISO image, its size, and the time to read all of it" width="1440" height="816" loading="lazy"><figcaption>Media screen: the image, how the machine can start from it, and how long reading all of it would take.</figcaption></figure>
 <p>This virtual CD is slow, about 400 KB/s, so big images are not practical. <a href="https://github.com/tetronos/tetron-netboot">tetron-netboot</a> makes a small ISO out of a big one and sends the rest over HTTP. Together they can <a href="howto.html#unattended">install TetronOS with nobody at the machine</a>.</p>
+</div></section>
+<section id="related"><div class="wrap">
+<h2>Servers with a BMC? Use tetron-bmctui</h2>
+<p>tetron-amttui is for PCs, laptops and NUCs with Intel AMT (vPro). Servers usually have another kind of management computer, a BMC. Its sister tool <a href="https://tetronos.github.io/tetron-bmctui/">tetron-bmctui</a> gives system administrators the same for those: serial console, power, sensors and event log over IPMI, with a similar screen and keys.</p>
+<a class="btn ghost" href="https://tetronos.github.io/tetron-bmctui/">Go to tetron-bmctui</a>
 </div></section>
 <section id="install"><div class="wrap">
 <h2>Install</h2>
