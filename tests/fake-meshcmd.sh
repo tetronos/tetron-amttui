@@ -1,11 +1,21 @@
 #!/bin/sh
 # Fake meshcmd for tests. Replays recorded output, and misbehaves on request.
+#
 # The user name in the action file picks the behaviour:
 #   echo       print the action file and its path
 #   status600  the answer for a wrong password, a closed port and no answer
 #   silent     end without a word
 #   hang       never answer, like a lost AMT connection, and ignore SIGTERM
 #   anything else: the recorded answer of a real machine, with exit code 1
+#
+# Power changes need a file `state` beside this script, so a test copies the
+# script into a folder of its own. `state` holds `on` or `off`. A file `mood`
+# there changes the answer to a power change:
+#   notready N   refuse N times, then do it
+#   lost         do it, but end like a broken connection
+#   deaf         do not do it, and end like a broken connection
+#   never        always refuse
+# Every request for a change is added to `requests`.
 here=$(dirname "$0")
 case "$*" in *s3cret*) echo "fake: password in the arguments"; exit 9 ;; esac
 env | grep -q s3cret && { echo "fake: password in the environment"; exit 9; }
@@ -15,9 +25,23 @@ env | grep -q s3cret && { echo "fake: password in the environment"; exit 9; }
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$file"; }
 file=$2
 case $(field username) in
-echo) cat "$file"; echo; echo "file $file" ;;
+echo) cat "$file"; echo; echo "file $file"; exit ;;
 status600) echo "Error, status 600."; exit 1 ;;
 silent) exit 1 ;;
 hang) trap '' TERM; echo "Connecting..."; sleep 60 ;;
-*) cat "$here/fixtures/$(field action).txt"; exit 1 ;;
 esac
+shift 2
+if [ "$(field action)" = amtpower ] && [ -f "$here/state" ]; then
+  [ $# = 0 ] && { case $(cat "$here/state") in on) echo "Current power state: Power on" ;; *) echo "Current power state: Soft off" ;; esac; exit 0; }
+  echo "$*" >>"$here/requests"
+  read -r mood count 2>/dev/null <"$here/mood"
+  case $mood in
+  never) echo "NOT READY"; exit 0 ;;
+  deaf) echo "Error, status 600."; exit 1 ;;
+  notready) [ "$count" -gt 0 ] && { echo "notready $((count - 1))" >"$here/mood"; echo "NOT READY"; exit 0; } ;;
+  esac
+  case $1 in --poweroff) echo off ;; *) echo on ;; esac >"$here/state"
+  [ "$mood" = lost ] && { echo "Error, status 600."; exit 1; }
+  echo SUCCESS; exit 0
+fi
+cat "$here/fixtures/$(field action).txt"; exit 1

@@ -63,19 +63,22 @@ pub fn tested_version(tool: &Tool) -> Result<Option<&'static str>, String> {
     Ok(TESTED.iter().find(|(_, want)| *want == sum).map(|(name, _)| *name))
 }
 
-/// Actions that only read. Later phases add the ones that change something.
+/// What it can be asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Power,
     Features,
     EventLog,
+    /// Changes the machine. `flag` is the option for the power change, `boot`
+    /// the device for the next start, once.
+    SetPower { flag: &'static str, boot: Option<&'static str> },
 }
 
 impl Action {
     /// The name in the action file. It must be lower case.
     fn name(self) -> &'static str {
         match self {
-            Action::Power => "amtpower",
+            Action::Power | Action::SetPower { .. } => "amtpower",
             Action::Features => "amtfeatures",
             Action::EventLog => "amteventlog",
         }
@@ -128,7 +131,17 @@ pub fn run(tool: &Tool, login: Login, action: Action, limit: Duration) -> Result
     // that holds the password.
     let dir = PrivateDir::new().map_err(|e| Failed::Start(format!("private folder: {e}")))?;
     let file = dir.write("action.json", settings.as_bytes()).map_err(|e| Failed::Start(format!("action file: {e}")))?;
-    let o = proc::run(Command::new(&tool.path).arg("--actionfile").arg(&file).current_dir(dir.path()), b"", limit)?;
+    let mut cmd = Command::new(&tool.path);
+    cmd.arg("--actionfile").arg(&file).current_dir(dir.path());
+    // It takes these two only as arguments, not from the file. They are no
+    // secret. Without a flag it would only read the power state.
+    if let Action::SetPower { flag, boot } = action {
+        cmd.arg(flag);
+        if let Some(device) = boot {
+            cmd.args(["--bootdevice", device]);
+        }
+    }
+    let o = proc::run(&mut cmd, b"", limit)?;
     // The exit code is not looked at: it can be 1 after a good answer.
     let text = format!("{}{}", o.out, o.err).replace('\r', "");
     Ok(if text.contains("status 600") || text.trim().is_empty() { Reply::Unclear } else { Reply::Text(text) })

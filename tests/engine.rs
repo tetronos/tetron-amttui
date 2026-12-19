@@ -3,11 +3,12 @@
 //! computer. The questions after that go to fake-curl.sh and fake-meshcmd.sh.
 //! Each test uses its own 127.x network, because the tests run side by side.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use tetron_amttui::amt::{self, Error, Power, Target, Tools};
+use tetron_amttui::amt::{self, BootDevice, Error, Patience, Power, PowerAction, Target, Tools};
 use tetron_amttui::discover::{self, Fingerprint, Limits};
+use tetron_amttui::machine::{self, Command as Ask, News, Settings, State};
 use tetron_amttui::{meshcmd, proc::PrivateDir};
 
 /// A TLS server that goes away with the test.
@@ -64,7 +65,8 @@ fn tools() -> Tools {
 }
 
 fn target(dir: &PrivateDir, addresses: &[&str], fingerprint: Option<Fingerprint>, password: &str) -> Target {
-    let file = dir.write(&format!("pw-{}", password.len()), password.as_bytes()).unwrap();
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let file = dir.write(&format!("pw-{}", COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), password.as_bytes()).unwrap();
     Target {
         name: "t".into(),
         addresses: addresses.iter().map(|s| s.to_string()).collect(),
@@ -148,4 +150,173 @@ fn a_machine_without_tls_needs_no_certificate() {
     let tools = tools();
     let link = amt::connect(&t, &tools, &limits()).unwrap();
     assert_eq!((link.address(), link.power_state()), ("192.0.2.1", Ok(Power::On)));
+}
+
+// ----- power changes ----------------------------------------------------------
+
+/// A copy of the fakes with a machine that remembers its power state.
+struct Lab {
+    dir: PrivateDir,
+    tools: Tools,
+}
+
+impl Lab {
+    fn new(state: &str, mood: &str) -> Lab {
+        let dir = PrivateDir::new().unwrap();
+        let from = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+        // With `cp`, not from here: while this process has the copy open for
+        // writing, a test next to it can start a program, which inherits the
+        // open file, and then Linux refuses to run the script.
+        let ok = std::process::Command::new("cp").args([format!("{from}/fake-meshcmd.sh"), format!("{from}/fake-curl.sh")]).arg(dir.path()).status().unwrap();
+        assert!(ok.success());
+        std::os::unix::fs::symlink(format!("{from}/fixtures"), dir.path().join("fixtures")).unwrap();
+        std::fs::write(dir.path().join("state"), state).unwrap();
+        std::fs::write(dir.path().join("mood"), mood).unwrap();
+        let tools = Tools { meshcmd: meshcmd::locate(Some(&dir.path().join("fake-meshcmd.sh"))).unwrap(), curl: dir.path().join("fake-curl.sh").display().to_string() };
+        Lab { dir, tools }
+    }
+
+    /// Without TLS, so that no server is needed.
+    fn target(&self) -> Target {
+        Target { tls: false, ..target(&self.dir, &["192.0.2.1"], None, GOOD) }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("requests")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
+    fn change(&self, a: PowerAction, boot: BootDevice) -> Result<String, Error> {
+        let t = self.target();
+        let mut link = amt::connect(&t, &self.tools, &limits()).unwrap();
+        link.set_power(a, boot, &patience(), &|_| {}, &|| true)
+    }
+}
+
+fn patience() -> Patience {
+    let ms = Duration::from_millis;
+    Patience { tries: 4, gap: ms(150), confirm: ms(300), look: ms(20) }
+}
+
+#[test]
+fn power_change_is_confirmed_by_the_state() {
+    let lab = Lab::new("on", "");
+    assert!(lab.change(PowerAction::Off, BootDevice::Normal).unwrap().contains("confirmed"));
+    assert!(lab.change(PowerAction::On, BootDevice::Network).unwrap().contains("confirmed"));
+    assert!(lab.change(PowerAction::Reset, BootDevice::BiosSetup).unwrap().contains("accepted by AMT"));
+    assert_eq!(lab.requests(), ["--poweroff", "--poweron --bootdevice pxe", "--reset --bootdevice bios"]);
+}
+
+#[test]
+fn a_refused_change_is_repeated_but_not_for_ever() {
+    let lab = Lab::new("on", "notready 2");
+    assert!(lab.change(PowerAction::Cycle, BootDevice::Normal).is_ok());
+    assert_eq!(lab.requests().len(), 3);
+    let lab = Lab::new("on", "never");
+    assert!(matches!(lab.change(PowerAction::Off, BootDevice::Normal), Err(Error::Refused(m)) if m.contains("NOT READY")));
+    assert_eq!(lab.requests().len(), 4);
+}
+
+#[test]
+fn a_lost_answer_never_causes_a_second_reset() {
+    // It happened, but the answer was lost. Off can be seen in the state.
+    let lab = Lab::new("on", "lost");
+    assert!(lab.change(PowerAction::Off, BootDevice::Normal).unwrap().contains("confirmed"));
+    assert_eq!(lab.requests().len(), 1);
+    // A reset can not be seen, so the user has to look. It is not repeated.
+    let lab = Lab::new("on", "lost");
+    assert!(matches!(lab.change(PowerAction::Reset, BootDevice::Normal), Err(Error::Unknown(_))));
+    assert_eq!(lab.requests().len(), 1);
+    // It did not happen: the state shows it, so it is safe to ask again.
+    let lab = Lab::new("on", "deaf");
+    assert!(lab.change(PowerAction::Off, BootDevice::Normal).is_err());
+    assert_eq!(lab.requests().len(), 4);
+}
+
+/// A worker with its news in a channel.
+fn worker(lab: &Lab, t: Target, audit: Option<PathBuf>) -> (machine::Handle, std::sync::mpsc::Receiver<News>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ms = Duration::from_millis;
+    let s = Settings { limits: limits(), patience: patience(), refresh: ms(100), fresh: ms(2000), retry: (ms(50), ms(200)), audit_dir: audit };
+    (machine::start(t, lab.tools.clone(), s, move |n| drop(tx.send(n))), rx)
+}
+
+/// Skip news until `pick` finds what it wants.
+fn until<T>(rx: &std::sync::mpsc::Receiver<News>, pick: impl Fn(News) -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(x) = pick(rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("news in time")) {
+            return x;
+        }
+    }
+}
+
+fn result(n: News) -> Option<Result<String, String>> {
+    if let News::Result(r) = n { Some(r) } else { None }
+}
+
+#[test]
+fn worker_reads_changes_and_records() {
+    let lab = Lab::new("on", "");
+    let log = lab.dir.path().join("audit");
+    let (h, rx) = worker(&lab, lab.target(), Some(log.clone()));
+    let inventory = until(&rx, |n| if let News::Inventory(i) = n { Some(i) } else { None });
+    assert_eq!(inventory.model, "NUC13L3Hv5");
+    let power = |asked| Ask::Power { action: PowerAction::Off, boot: BootDevice::Normal, asked };
+    // Asked for too long ago: the user may have looked at an old state.
+    h.send(power(Instant::now() - Duration::from_secs(5)));
+    assert!(until(&rx, result).unwrap_err().contains("too long"));
+    assert!(lab.requests().is_empty());
+    h.send(power(Instant::now()));
+    assert!(until(&rx, result).is_ok());
+    // It looks at the state by itself after that.
+    until(&rx, |n| matches!(n, News::Power(Power::Off)).then_some(()));
+    // Someone else turns it on. What can be requested is read again then.
+    std::fs::write(lab.dir.path().join("state"), "on").unwrap();
+    until(&rx, |n| matches!(n, News::Power(Power::On)).then_some(()));
+    until(&rx, |n| matches!(n, News::Capabilities(_)).then_some(()));
+    let text = std::fs::read_to_string(log.join("audit.log")).unwrap();
+    assert!(text.lines().count() == 2 && text.contains("run Power off") && text.contains("done Power off"), "{text}");
+    h.stop();
+    let t = Instant::now();
+    while !h.finished() {
+        assert!(t.elapsed() < Duration::from_secs(6), "the worker does not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn no_record_means_no_change() {
+    let lab = Lab::new("on", "");
+    let (h, rx) = worker(&lab, lab.target(), Some("/proc/no/such/place".into()));
+    until(&rx, |n| matches!(n, News::State(State::Ready)).then_some(()));
+    h.send(Ask::Power { action: PowerAction::Off, boot: BootDevice::Normal, asked: Instant::now() });
+    assert!(until(&rx, result).unwrap_err().contains("audit log"));
+    assert!(lab.requests().is_empty());
+}
+
+#[test]
+fn worker_finds_a_lost_machine_again() {
+    let lab = Lab::new("on", "");
+    certificate(lab.dir.path(), "a");
+    let (server, want) = serve(lab.dir.path(), "a", "127.14.0.2");
+    let t = target(&lab.dir, &["127.14.0.2", "127.14.0.3"], Some(want), GOOD);
+    let (h, rx) = worker(&lab, t, None);
+    until(&rx, |n| matches!(n, News::State(State::Ready)).then_some(()));
+    drop(server);
+    until(&rx, |n| matches!(n, News::State(State::Lost { .. })).then_some(()));
+    // While it is away, a power change is refused and not kept for later.
+    h.send(Ask::Power { action: PowerAction::Off, boot: BootDevice::Normal, asked: Instant::now() });
+    assert!(until(&rx, result).unwrap_err().contains("away"));
+    let (_server, _) = serve(lab.dir.path(), "a", "127.14.0.3");
+    assert_eq!(until(&rx, |n| if let News::Address(a) = n { Some(a) } else { None }), "127.14.0.3");
+    until(&rx, |n| matches!(n, News::Power(Power::On)).then_some(()));
+    assert!(lab.requests().is_empty());
+}
+
+#[test]
+fn worker_does_not_repeat_a_wrong_password() {
+    let lab = Lab::new("on", "");
+    let (_h, rx) = worker(&lab, Target { tls: false, ..target(&lab.dir, &["192.0.2.1"], None, "wrong") }, None);
+    until(&rx, |n| matches!(n, News::State(State::Stopped(Error::LoginRefused))).then_some(()));
+    assert!(rx.recv_timeout(Duration::from_millis(600)).is_err(), "it must wait for the user");
 }

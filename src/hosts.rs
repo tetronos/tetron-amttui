@@ -38,7 +38,7 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// Replace a leading `~/` with the home folder. The shell does not do this for
 /// text inside a file.
-fn expand_home(p: &str) -> String {
+pub fn expand_home(p: &str) -> String {
     match (p.strip_prefix("~/"), std::env::var("HOME")) {
         (Some(rest), Ok(home)) => format!("{home}/{rest}"),
         _ => p.to_string(),
@@ -180,25 +180,100 @@ fn change(path: &Path, edit: impl FnOnce(&mut DocumentMut) -> Result<(), String>
     replace_private(path, &new).map_err(|e| format!("{shown}: {e}"))
 }
 
+/// Write the values of a machine into its entry. A value that did not change is
+/// left alone, so that a comment behind it stays.
+fn fill(e: &mut Table, t: &Target) {
+    let old = entry(e).ok();
+    let mut put = |key: &str, same: bool, v: Option<Item>| match v {
+        _ if same && e.contains_key(key) => {}
+        Some(v) => e[key] = v,
+        None => {
+            e.remove(key);
+        }
+    };
+    let same = |f: fn(&Target, &Target) -> bool| old.as_ref().is_some_and(|o| f(o, t));
+    put("name", same(|a, b| a.name == b.name), Some(value(&t.name)));
+    let address = match t.addresses.as_slice() {
+        [one] => value(one),
+        all => value(all.iter().collect::<toml_edit::Array>()),
+    };
+    put("address", same(|a, b| a.addresses == b.addresses), Some(address));
+    put("user", same(|a, b| a.user == b.user), Some(value(&t.user)));
+    put("pass_file", same(|a, b| a.pass_file == expand_home(&b.pass_file)), Some(value(&t.pass_file)));
+    put("fingerprint", same(|a, b| a.fingerprint == b.fingerprint), t.fingerprint.map(|f| value(f.to_string())));
+    put("tls", same(|a, b| a.tls == b.tls), (!t.tls).then(|| value(false)));
+}
+
+/// Find the entry of a machine, with its position.
+fn position(list: &ArrayOfTables, name: &str) -> Result<usize, String> {
+    list.iter().position(|e| e.get("name").and_then(Item::as_str) == Some(name)).ok_or(format!("no machine named {name}"))
+}
+
+/// Change the entry of the machine that was called `old_name`.
+pub fn update(path: &Path, old_name: &str, t: &Target) -> Result<(), String> {
+    read_password(&expand_home(&t.pass_file))?;
+    change(path, |doc| {
+        let list = doc.get_mut("host").and_then(Item::as_array_of_tables_mut).ok_or("the list is empty")?;
+        let at = position(list, old_name)?;
+        fill(list.get_mut(at).expect("the position was just found"), t);
+        Ok(())
+    })
+}
+
+/// Take a machine out of the list. Nothing on the machine changes, and its
+/// password file stays.
+pub fn remove(path: &Path, name: &str) -> Result<(), String> {
+    change(path, |doc| {
+        let list = doc.get_mut("host").and_then(Item::as_array_of_tables_mut).ok_or("the list is empty")?;
+        let at = position(list, name)?;
+        list.remove(at);
+        Ok(())
+    })
+}
+
+/// Save a typed password in a new private file in `dir` and give its path. A
+/// file that exists is never written to.
+pub fn new_password_file(dir: &Path, name: &str, password: &str) -> Result<PathBuf, String> {
+    if password.is_empty() || password.chars().any(char::is_control) {
+        return Err("the password must not be empty or hold control characters".into());
+    }
+    let fail = |e: std::io::Error| format!("password file in {}: {e}", dir.display());
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(fail)?;
+    // The name of the machine must not be able to leave the folder.
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' }).collect();
+    for i in 0..100 {
+        let path = dir.join(if i == 0 { format!("{safe}.pw") } else { format!("{safe}-{i}.pw") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(mut file) => {
+                return match writeln!(file, "{password}") {
+                    Ok(()) => Ok(path),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&path);
+                        Err(fail(e))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    Err(format!("too many password files for {safe} in {}", dir.display()))
+}
+
+/// Check one machine with the same rules as for the list.
+pub fn check(t: &Target) -> Result<(), String> {
+    let mut e = Table::new();
+    fill(&mut e, t);
+    entry(&e).map(|_| ())
+}
+
 /// Add a machine to the end of the list. The list is created if needed.
 pub fn add(path: &Path, t: &Target) -> Result<(), String> {
     // Check the password file now: a mistake is easiest to correct here.
     read_password(&expand_home(&t.pass_file))?;
     change(path, |doc| {
         let mut e = Table::new();
-        e["name"] = value(&t.name);
-        e["address"] = match t.addresses.as_slice() {
-            [one] => value(one),
-            all => value(all.iter().collect::<toml_edit::Array>()),
-        };
-        e["user"] = value(&t.user);
-        e["pass_file"] = value(&t.pass_file);
-        if let Some(f) = t.fingerprint {
-            e["fingerprint"] = value(f.to_string());
-        }
-        if !t.tls {
-            e["tls"] = value(false);
-        }
+        fill(&mut e, t);
         doc.entry("host").or_insert(Item::ArrayOfTables(ArrayOfTables::new())).as_array_of_tables_mut().ok_or("no [[host]] list")?.push(e);
         Ok(())
     })
@@ -208,8 +283,8 @@ pub fn add(path: &Path, t: &Target) -> Result<(), String> {
 pub fn set_fingerprint(path: &Path, name: &str, f: Fingerprint) -> Result<(), String> {
     change(path, |doc| {
         let list = doc.get_mut("host").and_then(Item::as_array_of_tables_mut).ok_or("the list is empty")?;
-        let e = list.iter_mut().find(|e| e.get("name").and_then(Item::as_str) == Some(name)).ok_or(format!("no machine named {name}"))?;
-        e["fingerprint"] = value(f.to_string());
+        let at = position(list, name)?;
+        list.get_mut(at).expect("the position was just found")["fingerprint"] = value(f.to_string());
         Ok(())
     })
 }
@@ -261,6 +336,31 @@ mod tests {
         assert_eq!(load(&list).unwrap(), [t]);
         assert!(set_fingerprint(&list, "other", f).is_err());
         assert_eq!(std::fs::metadata(&list).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn edit_and_remove() {
+        let d = PrivateDir::new().unwrap();
+        let pass = new_password_file(&d.path().join("pw"), "../a b", "p w").unwrap();
+        assert_eq!((pass.parent().unwrap(), read_password(pass.to_str().unwrap()).unwrap().as_str()), (d.path().join("pw").as_path(), "p w"));
+        // A second one does not overwrite the first.
+        assert_ne!(new_password_file(&d.path().join("pw"), "../a b", "x").unwrap(), pass);
+        let text = ONE.replace("/p\"", &format!("{}\" # kept", pass.display()));
+        let list = d.write("hosts.toml", text.as_bytes()).unwrap();
+        let mut t = load(&list).unwrap().remove(0);
+        (t.name, t.addresses, t.tls) = ("other".into(), vec!["192.0.2.5".into()], false);
+        update(&list, "nuc1", &t).unwrap();
+        assert_eq!(load(&list).unwrap(), [t.clone()]);
+        let now = std::fs::read_to_string(&list).unwrap();
+        assert!(now.contains("# my machines") && now.contains("# kept"), "{now}");
+        // Back to TLS takes the line out again.
+        t.tls = true;
+        update(&list, "other", &t).unwrap();
+        assert!(!std::fs::read_to_string(&list).unwrap().contains("tls"));
+        assert!(update(&list, "nuc1", &t).is_err() && remove(&list, "nuc1").is_err());
+        remove(&list, "other").unwrap();
+        assert_eq!(load(&list).unwrap(), []);
+        assert!(pass.exists());
     }
 
     #[test]

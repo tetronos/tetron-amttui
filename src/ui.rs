@@ -1,0 +1,882 @@
+//! Layout and drawing. `draw` turns the state into a `Canvas` and records what
+//! can be clicked in `app.hits`, so what is drawn and what can be clicked come
+//! from the same code.
+//!
+//! Width rules, as in tetron-bmctui:
+//!   120 columns or more   navigation, main, details
+//!   97 to 119             navigation, main; details on request (d)
+//!   below 97              one pane; navigation opens on top of it
+
+use crate::app::{App, F_PASSWORD, FIELDS, Hit, Machine, Mode, NAV, Screen};
+use crate::canvas::{Canvas, Kind, Rect};
+use crossterm::event::KeyCode;
+use std::time::Duration;
+use tetron_amttui::amt::{BootDevice, Error, Power, PowerAction};
+use tetron_amttui::machine::State;
+
+const WIDE: usize = 120;
+const MEDIUM: usize = 97;
+const NAV_W: usize = 14;
+const DETAILS_W: usize = 24;
+const MIN_W: usize = 40;
+const MIN_H: usize = 12;
+
+/// A line made of pieces with their own look.
+pub type Line = Vec<(String, Kind)>;
+
+fn line(text: impl Into<String>, kind: Kind) -> Line {
+    vec![(text.into(), kind)]
+}
+
+/// Break text into lines of at most `width` characters, at spaces if possible.
+/// Longer words are split, so that nothing is cut off.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out: Vec<String> = vec![];
+    let mut now = String::new();
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        if !now.is_empty() && now.chars().count() + 1 + word.len() > width {
+            out.push(std::mem::take(&mut now));
+        }
+        while word.len() > width {
+            out.push(word.drain(..width).collect());
+        }
+        if !now.is_empty() {
+            now.push(' ');
+        }
+        now.extend(word);
+    }
+    if !now.is_empty() || out.is_empty() {
+        out.push(now);
+    }
+    out
+}
+
+/// A time as a short text: `4s`, `2m10s`, `3h5m`.
+fn short(d: Duration) -> String {
+    match d.as_secs() {
+        s @ 0..60 => format!("{s}s"),
+        s @ 60..3600 => format!("{}m{}s", s / 60, s % 60),
+        s => format!("{}h{}m", s / 3600, s / 60 % 60),
+    }
+}
+
+fn power_word(p: &Power) -> (&str, Kind) {
+    match p {
+        Power::On => ("on", Kind::Good),
+        Power::Off => ("off", Kind::Warn),
+        Power::Sleep => ("sleep", Kind::Warn),
+        Power::Other(s) => (s.as_str(), Kind::Warn),
+    }
+}
+
+/// The state of a machine in one or two words, always with its age. AMT is
+/// often away for a short time, so a state without an age says little.
+fn state_word(m: &Machine) -> (String, Kind) {
+    match (&m.state, &m.power) {
+        (None, _) => ("not connected".into(), Kind::Dim),
+        (Some(State::Searching), _) => ("searching".into(), Kind::Warn),
+        (Some(State::Busy(_)), _) => ("busy".into(), Kind::Warn),
+        (Some(State::Lost { since, .. }), _) => (format!("lost {}", short(since.elapsed())), Kind::Warn),
+        (Some(State::Stopped(e)), _) => (stop_word(e).into(), Kind::Bad),
+        (Some(State::Ready), Some((p, at))) => {
+            let (w, k) = power_word(p);
+            (format!("{w} {}", short(at.elapsed())), k)
+        }
+        (Some(State::Ready), None) => ("reading".into(), Kind::Normal),
+    }
+}
+
+fn stop_word(e: &Error) -> &'static str {
+    match e {
+        Error::LoginRefused => "LOGIN REFUSED",
+        Error::WrongCertificate { .. } => "WRONG CERT",
+        Error::NotPinned => "NO CERT YET",
+        _ => "ERROR",
+    }
+}
+
+/// What the user can do about a machine that is not ready.
+fn advice(m: &Machine) -> Option<(String, Kind)> {
+    match m.state.as_ref()? {
+        State::Lost { why, tries, .. } => Some((format!("{why} (try {tries}). Looking again."), Kind::Warn)),
+        State::Stopped(e @ (Error::NotPinned | Error::WrongCertificate { .. })) => Some((format!("{e} Key c looks at the certificate."), Kind::Bad)),
+        State::Stopped(e) => Some((format!("{e} Key r tries again."), Kind::Bad)),
+        State::Busy(step) => Some((step.clone(), Kind::Warn)),
+        _ => None,
+    }
+}
+
+// ----- content of the screens -------------------------------------------------
+
+/// The text of the open screen. Also used for the export.
+pub fn content(app: &App, width: usize) -> Vec<Line> {
+    match app.screen {
+        Screen::Machines => machines(app),
+        Screen::Info => app.machine().map(|m| info(m, width)).unwrap_or_default(),
+        Screen::Events => events(app),
+    }
+}
+
+/// Cut or fill a text to a column, with one space behind it.
+fn column(t: &str, w: usize) -> String {
+    let t: String = if t.chars().count() > w { t.chars().take(w - 1).chain(['~']).collect() } else { t.into() };
+    format!("{t:<w$} ")
+}
+
+fn machines(app: &App) -> Vec<Line> {
+    if app.machines.is_empty() {
+        return vec![
+            line("The list is empty.", Kind::Head),
+            vec![],
+            line("a  adds a machine", Kind::Normal),
+            line("s  scans a network for Intel AMT", Kind::Normal),
+        ];
+    }
+    let head = [("NAME", 12), ("STATE", 13), ("AMT ADDRESS", 15), ("OS ADDRESS", 15), ("VERSION", 12)];
+    let mut out = vec![line(head.iter().map(|(t, w)| column(t, *w)).collect::<String>() + "NOTE", Kind::Head)];
+    for m in &app.machines {
+        let (word, kind) = state_word(m);
+        let address = m.address.clone().unwrap_or_else(|| m.target.addresses[0].clone());
+        let mut l = vec![
+            (column(&m.target.name, 12), Kind::Normal),
+            (column(&word, 13), kind),
+            (column(&address, 15), Kind::Normal),
+            (column(&m.os_address().unwrap_or_else(|| "-".into()), 15), Kind::Normal),
+            (column(m.version.as_deref().unwrap_or("-"), 12), Kind::Normal),
+        ];
+        if !m.target.tls {
+            l.push(("NO TLS".into(), Kind::Bad));
+        }
+        out.push(l);
+    }
+    out
+}
+
+/// `name  value`, two of them in a line if there is room.
+fn pair(a: (&str, &str), b: (&str, &str), width: usize) -> Vec<Line> {
+    let one = |(n, v): (&str, &str)| -> Option<Line> { (!v.is_empty()).then(|| vec![(format!("{n:<10}"), Kind::Dim), (v.to_string(), Kind::Normal)]) };
+    let half = width / 2;
+    match (one(a), one(b)) {
+        (Some(mut x), Some(y)) if width >= 70 && 10 + a.1.chars().count() < half => {
+            x.push((" ".repeat(half - 10 - a.1.chars().count()), Kind::Normal));
+            x.extend(y);
+            vec![x]
+        }
+        (x, y) => x.into_iter().chain(y).collect(),
+    }
+}
+
+/// Everything about one machine. Values that AMT does not give are left out.
+fn info(m: &Machine, width: usize) -> Vec<Line> {
+    let mut v: Vec<Line> = vec![];
+    let (word, kind) = match &m.power {
+        Some((p, at)) => {
+            let (w, k) = power_word(p);
+            (format!("{}, {} ago", w.to_uppercase(), short(at.elapsed())), k)
+        }
+        None => ("not known yet".into(), Kind::Dim),
+    };
+    let mut first = vec![("Power     ".to_string(), Kind::Dim), (word, kind)];
+    if !m.target.tls {
+        first.push(("    NO TLS".into(), Kind::Bad));
+    }
+    v.push(first);
+    if let Some((text, kind)) = advice(m) {
+        v.extend(wrap(&text, width).into_iter().map(|l| line(l, kind)));
+    }
+    if let Some((r, at)) = &m.last {
+        let (text, kind) = match r {
+            Ok(t) => (t, Kind::Good),
+            Err(t) => (t, Kind::Bad),
+        };
+        v.extend(wrap(&format!("Last change, {} ago: {text}", short(at.elapsed())), width).into_iter().map(|l| line(l, kind)));
+    }
+    let (amt, os) = (m.address.clone().unwrap_or_default(), m.os_address().unwrap_or_default());
+    v.extend(pair(("AMT", &amt), ("OS", &os), width));
+    v.extend(pair(("Version", m.version.as_deref().unwrap_or("")), ("", ""), width));
+    if let Some(i) = &m.inventory {
+        v.push(vec![]);
+        v.extend(pair(("Model", &i.model), ("Maker", &i.maker), width));
+        v.extend(pair(("Serial", &i.serial), ("Board", &i.board), width));
+        v.extend(pair(("BIOS", &i.bios), ("Date", &i.bios_date), width));
+        v.push(vec![]);
+        v.extend(pair(("CPU", &i.cpu), ("", ""), width));
+        for (name, list) in [("Memory", &i.memory), ("Disk", &i.disks)] {
+            for (n, text) in list.iter().enumerate() {
+                v.extend(pair((&format!("{name} {}", n + 1), text), ("", ""), width));
+            }
+        }
+    } else if matches!(m.state, Some(State::Ready)) && !m.missing.iter().any(|(w, _)| *w == "hardware") {
+        v.extend([vec![], line("reading the hardware ...", Kind::Dim)]);
+    }
+    for (what, why) in &m.missing {
+        v.push(line(format!("{what} not read: {why}"), Kind::Warn));
+    }
+    if let Some(e) = &m.events {
+        v.extend([vec![], line("Last events", Kind::Head)]);
+        v.extend(e.iter().take(5).map(event_line));
+    }
+    v
+}
+
+/// The time without parts of a second and without the zone. The clock of AMT
+/// is shown as it is.
+fn event_line(e: &tetron_amttui::amt::Event) -> Line {
+    let time: String = e.time.chars().take(19).collect();
+    vec![(format!("{time}  "), Kind::Dim), (format!("{} {}", column(&e.source, 14), e.text), Kind::Normal)]
+}
+
+fn events(app: &App) -> Vec<Line> {
+    let list = app.events();
+    if list.is_empty() {
+        let known = app.machine().is_some_and(|m| m.events.is_some());
+        return vec![line(if known { "No events." } else { "The event log was not read yet." }, Kind::Dim)];
+    }
+    list.into_iter().map(event_line).collect()
+}
+
+/// The details pane: more about the machine under the cursor.
+fn details(m: &Machine, width: usize) -> Vec<Line> {
+    let yes = |b: Option<bool>| match b {
+        Some(true) => "enabled",
+        Some(false) => "DISABLED",
+        None => "?",
+    };
+    let t = &m.target;
+    let mut v = vec![line(&t.name, Kind::Head), vec![]];
+    let mut put = |name: &str, value: &str, kind| {
+        // A long value goes below its name.
+        if name.len().max(8) + 1 + value.chars().count() <= width {
+            v.push(vec![(format!("{name:<8} "), Kind::Dim), (value.into(), kind)]);
+        } else {
+            v.push(line(name, Kind::Dim));
+            v.extend(wrap(value, width).into_iter().map(|l| line(l, kind)));
+        }
+    };
+    let (word, kind) = state_word(m);
+    put("state", &word, kind);
+    put("user", &t.user, Kind::Normal);
+    if t.tls {
+        let f = t.fingerprint.map(|f| f.to_string());
+        put("cert", &f.map_or("not accepted yet".into(), |f| format!("{}..{}", &f[..8], &f[f.len() - 2..])), Kind::Normal);
+    } else {
+        put("TLS", "NO TLS", Kind::Bad);
+    }
+    if let Some(f) = &m.features {
+        for (n, x) in [("SOL", f.sol), ("IDE-R", f.ider), ("KVM", f.kvm)] {
+            put(n, yes(x), Kind::Normal);
+        }
+        put("consent", f.consent.as_deref().unwrap_or("?"), Kind::Normal);
+    }
+    put("may be at", &t.addresses.join(" "), Kind::Normal);
+    put("password file", &t.pass_file, Kind::Normal);
+    v
+}
+
+// ----- drawing ----------------------------------------------------------------
+
+fn inner(r: Rect) -> Rect {
+    Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2))
+}
+
+fn pane(c: &mut Canvas, r: Rect, title: &str, focus: bool) {
+    c.clear(r);
+    c.frame(r);
+    c.text(r.x + 2, r.y, r.w.saturating_sub(4), &format!(" {title} "), if focus { Kind::Sel } else { Kind::Head });
+}
+
+fn put(c: &mut Canvas, x: usize, y: usize, width: usize, l: &Line) {
+    let mut at = 0;
+    for (t, k) in l {
+        c.text(x + at, y, width.saturating_sub(at), t, *k);
+        at += t.chars().count();
+    }
+}
+
+/// Draw labels that can be clicked, one after the other.
+fn buttons(app: &mut App, c: &mut Canvas, mut x: usize, y: usize, end: usize, list: &[(&str, Hit, Kind)]) {
+    for (label, hit, kind) in list {
+        if x + label.len() > end {
+            break;
+        }
+        c.text(x, y, label.len(), label, *kind);
+        app.hits.push((Rect::new(x, y, label.len(), 1), *hit));
+        x += label.len() + 1;
+    }
+}
+
+fn key(c: char) -> Hit {
+    Hit::Key(KeyCode::Char(c))
+}
+
+pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    app.hits.clear();
+    if w < MIN_W || h < MIN_H {
+        c.text(0, 0, w, &format!("terminal too small ({MIN_W}x{MIN_H})"), Kind::Warn);
+        return c;
+    }
+    top_bar(app, &mut c);
+
+    // Panes next to each other share one column of their border.
+    let (top, height) = (1, h - 3);
+    let show_details = if w >= WIDE { !app.details } else { app.details };
+    let (mut left, mut right) = (0, w);
+    if w >= MEDIUM {
+        left = NAV_W + 1;
+        if show_details {
+            right = w - DETAILS_W - 1;
+        }
+    }
+    let side = Rect::new(right.saturating_sub(1), top, w + 1 - right.min(w), height);
+    if w < MEDIUM && show_details {
+        draw_details(app, &mut c, Rect::new(0, top, w, height));
+    } else {
+        draw_main(app, &mut c, Rect::new(left, top, right - left, height));
+        if right < w {
+            draw_details(app, &mut c, side);
+        }
+    }
+    if w >= MEDIUM || app.nav {
+        draw_nav(app, &mut c, Rect::new(0, top, NAV_W + 2, height));
+    }
+    bottom(app, &mut c);
+    draw_mode(app, &mut c);
+    c
+}
+
+/// One tab for each machine, with its state. The chosen one is always visible.
+fn top_bar(app: &mut App, c: &mut Canvas) {
+    const POWER: &str = "[ Power ]";
+    let room = c.w - POWER.len() - 1;
+    let tabs: Vec<(String, Kind)> = app
+        .machines
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let n = if i < 9 { format!("{} ", i + 1) } else { String::new() };
+            let (word, kind) = state_word(m);
+            (format!("[{n}{} {word}]", m.target.name), if app.current == Some(i) { Kind::Sel } else { kind })
+        })
+        .collect();
+    let chosen = app.current.unwrap_or(0);
+    let mut first = 0;
+    while first < chosen && tabs[first..=chosen].iter().map(|t| t.0.len() + 1).sum::<usize>() > room {
+        first += 1;
+    }
+    let mut x = 0;
+    for (i, (t, kind)) in tabs.iter().enumerate().skip(first) {
+        if x + t.len() > room {
+            break;
+        }
+        c.text(x, 0, t.len(), t, *kind);
+        app.hits.push((Rect::new(x, 0, t.len(), 1), Hit::Tab(i)));
+        x += t.len() + 1;
+    }
+    let x = c.w - POWER.len();
+    buttons(app, c, x, 0, c.w, &[(POWER, key('p'), Kind::Head)]);
+}
+
+fn draw_nav(app: &mut App, c: &mut Canvas, r: Rect) {
+    pane(c, r, "Screens", app.nav);
+    app.hits.push((r, Hit::Nothing));
+    let a = inner(r);
+    for (i, s) in NAV.iter().enumerate().take(a.h) {
+        let open = *s == app.screen;
+        let marked = if app.nav { app.nav_at == i } else { open };
+        c.line(a.x, a.y + i, a.w, &format!("{} {}", if open { ">" } else { " " }, s.title()), if marked { Kind::Sel } else { Kind::Normal });
+        app.hits.push((Rect::new(a.x, a.y + i, a.w, 1), Hit::Nav(i)));
+    }
+}
+
+fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
+    let name = app.machine().map(|m| m.target.name.clone()).unwrap_or_default();
+    let title = match app.screen {
+        Screen::Machines => format!("MACHINES ({})", app.machines.len()),
+        Screen::Info => format!("INFO: {name}"),
+        Screen::Events => {
+            let f = match (app.filtering, app.filter.as_str()) {
+                (true, f) => format!("  /{f}_"),
+                (false, "") => String::new(),
+                (false, f) => format!("  /{f}  (Esc clears)"),
+            };
+            format!("EVENTS: {name}  {}{f}", app.events().len())
+        }
+    };
+    pane(c, r, &title, !app.nav);
+    let a = inner(r);
+    let list: &[(&str, Hit, Kind)] = match app.screen {
+        Screen::Machines if app.machines.is_empty() => &[("[ Add ]", key('a'), Kind::Head), ("[ Scan network ]", key('s'), Kind::Head)],
+        Screen::Machines => &[
+            ("[ Connect ]", Hit::Key(KeyCode::Enter), Kind::Sel),
+            ("[ Add ]", key('a'), Kind::Head),
+            ("[ Edit ]", key('E'), Kind::Head),
+            ("[ Remove ]", key('x'), Kind::Head),
+            ("[ Certificate ]", key('c'), Kind::Head),
+            ("[ Scan network ]", key('s'), Kind::Head),
+        ],
+        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ All events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head)],
+        Screen::Events => &[("[ Filter ]", key('/'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)],
+    };
+    // The last row is for the buttons, the one above it stays empty.
+    buttons(app, c, a.x + 1, a.y + a.h - 1, a.x + a.w, list);
+    let width = a.w.saturating_sub(2);
+    let lines = content(app, width);
+    // The head of the list of machines does not scroll.
+    let head = usize::from(app.screen == Screen::Machines && !app.machines.is_empty());
+    if head == 1 {
+        put(c, a.x + 1, a.y, width, &lines[0]);
+    }
+    let rows = a.h.saturating_sub(2 + head).max(1);
+    app.rows = rows;
+    let body = &lines[head..];
+    let cursor = match app.screen {
+        Screen::Info => None,
+        Screen::Machines => (!app.machines.is_empty()).then_some(app.at),
+        Screen::Events => (!app.events().is_empty()).then_some(app.at),
+    };
+    if let Some(at) = cursor {
+        app.at = at.min(body.len() - 1);
+        app.scroll = app.scroll.clamp((app.at + 1).saturating_sub(rows), app.at);
+    }
+    app.scroll = app.scroll.min(body.len().saturating_sub(rows));
+    for (row, (i, l)) in body.iter().enumerate().skip(app.scroll).take(rows).enumerate() {
+        let y = a.y + head + row;
+        if cursor == Some(i) && !app.nav {
+            // The whole row in one look, so that it is easy to see.
+            c.line(a.x, y, a.w, &format!(" {}", l.iter().map(|(t, _)| t.as_str()).collect::<String>()), Kind::Sel);
+        } else {
+            put(c, a.x + 1, y, width, l);
+        }
+        if cursor.is_some() {
+            app.hits.push((Rect::new(a.x, y, a.w, 1), Hit::Row(i)));
+        }
+    }
+    if app.scroll + rows < body.len() {
+        c.text(r.x + r.w.saturating_sub(9), r.y + r.h - 1, 6, " more ", Kind::Head);
+    }
+}
+
+fn draw_details(app: &mut App, c: &mut Canvas, r: Rect) {
+    pane(c, r, "DETAILS", false);
+    let a = inner(r);
+    let width = a.w.saturating_sub(2);
+    let i = if app.screen == Screen::Machines { Some(app.at) } else { app.current };
+    let mut lines = match i.and_then(|i| app.machines.get(i)) {
+        Some(m) => details(m, width),
+        None => vec![line("No machine chosen.", Kind::Dim)],
+    };
+    // An event can be longer than its row.
+    if app.screen == Screen::Events
+        && let Some(e) = app.events().get(app.at)
+    {
+        lines = [line(&e.source, Kind::Head), vec![]].into_iter().chain(wrap(&e.time, width).into_iter().map(|l| line(l, Kind::Dim))).chain(wrap(&e.text, width).into_iter().map(|l| line(l, Kind::Normal))).collect();
+    }
+    for (y, l) in lines.iter().take(a.h).enumerate() {
+        put(c, a.x + 1, a.y + y, width, l);
+    }
+}
+
+/// The status line and the keys.
+fn bottom(app: &mut App, c: &mut Canvas) {
+    let y = c.h - 2;
+    let (lock, kind) = if app.unlocked { ("UNLOCKED", Kind::Warn) } else { ("read-only", Kind::Dim) };
+    buttons(app, c, 1, y, c.w, &[(lock, key('u'), kind)]);
+    let x = lock.len() + 2;
+    // A running power change is more important than an old message.
+    let step = app.machine().and_then(|m| if let Some(State::Busy(s)) = &m.state { Some((format!("{}: {s}", m.target.name), Kind::Warn)) } else { None });
+    let (text, kind) = step.unwrap_or_else(|| app.status.clone());
+    c.text(x, y, c.w.saturating_sub(x), &format!("| {text}"), kind);
+    let keys = match app.screen {
+        Screen::Machines => "Enter connect  a add  E edit  x remove  c certificate  s scan  u unlock  d details  ? help  q quit",
+        Screen::Info => "Tab screens  1-9 machine  p power  u unlock  r read again  v events  e export  ? help  q quit",
+        Screen::Events => "/ filter  r read again  e export  Esc back  1-9 machine  p power  ? help  q quit",
+    };
+    c.text(1, y + 1, c.w - 1, keys, Kind::Dim);
+}
+
+// ----- dialogs ----------------------------------------------------------------
+
+/// A box in the middle for `lines` rows, and the area inside it.
+fn dialog(app: &mut App, c: &mut Canvas, title: &str, width: usize, rows: usize) -> Rect {
+    let (w, h) = ((width + 4).min(c.w), (rows + 2).min(c.h));
+    let r = Rect::new((c.w - w) / 2, (c.h - h) / 2, w, h);
+    // What is behind a dialog can not be clicked.
+    app.hits.push((Rect::new(0, 0, c.w, c.h), Hit::Nothing));
+    pane(c, r, title, true);
+    Rect::new(r.x + 2, r.y + 1, w - 4, h - 2)
+}
+
+/// A box with text and buttons below it.
+fn text_dialog(app: &mut App, c: &mut Canvas, title: &str, text: &[(String, Kind)], list: &[(&str, Hit, Kind)]) {
+    let width = 66.min(c.w - 4);
+    let lines: Vec<(String, Kind)> = text.iter().flat_map(|(t, k)| wrap(t, width).into_iter().map(move |l| (l, *k))).collect();
+    let a = dialog(app, c, title, width, lines.len() + 2);
+    for (i, (t, k)) in lines.iter().enumerate().take(a.h.saturating_sub(2)) {
+        c.text(a.x, a.y + i, a.w, t, *k);
+    }
+    buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, list);
+}
+
+const ESC: Hit = Hit::Key(KeyCode::Esc);
+const ENTER: Hit = Hit::Key(KeyCode::Enter);
+
+const HELP: [&str; 19] = [
+    "Nothing is contacted until you connect to a machine.",
+    "",
+    "Enter    connect to the machine under the cursor",
+    "1 to 9   connect to that machine",
+    "m i v    Machines, Info, Events        Tab  choose a screen",
+    "p        power menu and next start",
+    "u        unlock or lock changes",
+    "r        read everything again",
+    "c        look at the certificate, accept a new one",
+    "a E x    add, edit, remove a machine of the list",
+    "s        scan a network for Intel AMT",
+    "/        filter the events             e    export as text",
+    "d        show or hide the details",
+    "q        quit",
+    "",
+    "AMT is often away for a short time, mostly after a power change.",
+    "The program looks for it again by itself.",
+    "",
+    "Changes are written to ~/.local/state/tetron-amttui/audit.log",
+];
+
+fn draw_mode(app: &mut App, c: &mut Canvas) {
+    match app.mode.clone() {
+        Mode::Normal => {}
+        Mode::Help => text_dialog(app, c, "HELP", &HELP.map(|l| (l.to_string(), Kind::Normal)), &[("[ Close ]", ESC, Kind::Sel)]),
+        Mode::Message(title, text) => {
+            let t: Vec<_> = text.into_iter().map(|l| (l, Kind::Normal)).collect();
+            text_dialog(app, c, &title, &t, &[("[ Close ]", ESC, Kind::Sel)]);
+        }
+        Mode::Wait(t) => text_dialog(app, c, "PLEASE WAIT", &[(t, Kind::Normal)], &[("[ Cancel (Esc) ]", ESC, Kind::Head)]),
+        Mode::Ask { title, text, yes, .. } => text_dialog(app, c, &title, &text, &[(yes, key('y'), Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]),
+        Mode::Power { at, boot } => power_menu(app, c, at, boot),
+        Mode::Form(f) => {
+            let title = if f.old.is_some() { "EDIT MACHINE" } else { "ADD MACHINE" };
+            let width = 66.min(c.w - 4);
+            let notes = ["Several addresses: with a comma between them.", "The password file has mode 0600 and the password in its first line.", "A typed password is saved in such a file."];
+            let a = dialog(app, c, title, width, FIELDS.len() + notes.len() + 5);
+            for (i, name) in FIELDS.iter().enumerate() {
+                let text = if i == F_PASSWORD { "*".repeat(f.text[i].0.chars().count()) } else { f.text[i].0.clone() };
+                let room = a.w.saturating_sub(16);
+                // The end is the part that is being typed.
+                let skip = text.chars().count().saturating_sub(room - 1);
+                let shown: String = text.chars().skip(skip).chain((f.at == i).then_some('_')).collect();
+                c.text(a.x, a.y + i, 15, name, Kind::Dim);
+                c.line(a.x + 15, a.y + i, room, &shown, if f.at == i { Kind::Sel } else { Kind::Normal });
+                app.hits.push((Rect::new(a.x, a.y + i, a.w, 1), Hit::Item(i)));
+            }
+            for (i, n) in notes.iter().enumerate() {
+                c.text(a.x, a.y + FIELDS.len() + 1 + i, a.w, n, Kind::Dim);
+            }
+            c.text(a.x, (a.y + a.h).saturating_sub(2), a.w, &f.error, Kind::Bad);
+            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Next (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+        }
+        Mode::Scan(text) => {
+            let t = [(format!("Network: {text}_"), Kind::Head), ("Every address in it is asked whether it is Intel AMT. No password is sent. Only scan a network that is yours.".into(), Kind::Normal)];
+            text_dialog(app, c, "SCAN NETWORK", &t, &[("[ Scan (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+        }
+        Mode::Found { network, list, at } => {
+            let a = dialog(app, c, &format!("FOUND IN {network}"), 66.min(c.w - 4), list.len().min(c.h - 6) + 2);
+            let rows = a.h.saturating_sub(2).max(1);
+            let skip = (at + 1).saturating_sub(rows);
+            for (row, (i, f)) in list.iter().enumerate().skip(skip).take(rows).enumerate() {
+                let note = match app.known(f.certificate).map(|m| &app.machines[m].target) {
+                    Some(t) if t.addresses.contains(&f.address) => t.name.clone(),
+                    Some(t) => format!("{}, MOVED HERE", t.name),
+                    None if f.certificate.is_none() => "new, NO TLS".into(),
+                    None => "new".into(),
+                };
+                let text = format!("{}{}{note}", column(&f.address, 16), column(f.version.as_deref().unwrap_or("not AMT?"), 14));
+                c.line(a.x, a.y + row, a.w, &text, if i == at { Kind::Sel } else { Kind::Normal });
+                app.hits.push((Rect::new(a.x, a.y + row, a.w, 1), Hit::Item(i)));
+            }
+            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Add or update (Enter) ]", ENTER, Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)]);
+        }
+    }
+}
+
+fn power_menu(app: &mut App, c: &mut Canvas, at: usize, boot: BootDevice) {
+    let Some(m) = app.machine() else { return };
+    let title = format!("POWER: {}  {}", m.target.name, state_word(m).0);
+    let mut rows: Vec<(String, bool)> = PowerAction::ALL.iter().map(|a| (if m.offers(*a) { a.label().into() } else { format!("{:<24} not now", a.label()) }, m.offers(*a))).collect();
+    rows.extend(BootDevice::ALL.iter().map(|b| {
+        let ok = m.can_boot(*b);
+        (format!("({}) {}{}", if *b == boot { "o" } else { " " }, b.label(), if ok { "" } else { "   not supported" }), ok)
+    }));
+    let n = PowerAction::ALL.len();
+    let a = dialog(app, c, &title, 50.min(c.w - 4), rows.len() + 5);
+    for (i, (text, ok)) in rows.iter().enumerate() {
+        // An empty row and a heading before the boot devices.
+        let y = a.y + i + if i >= n { 2 } else { 0 };
+        if i == n {
+            c.text(a.x, y - 1, a.w, "Next start, once, from:", Kind::Dim);
+        }
+        let kind = if i == at { Kind::Sel } else if *ok { Kind::Normal } else { Kind::Dim };
+        c.line(a.x, y, a.w, &format!(" {text}"), kind);
+        app.hits.push((Rect::new(a.x, y, a.w, 1), Hit::Item(i)));
+    }
+    c.text(a.x, a.y + a.h - 2, a.w, "It is sent together with on, cycle or reset.", Kind::Dim);
+    let lock = if app.unlocked { "[ Lock (u) ]" } else { "[ Unlock (u) ]" };
+    buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Choose (Enter) ]", ENTER, Kind::Head), (lock, key('u'), Kind::Warn), ("[ Close (Esc) ]", ESC, Kind::Head)]);
+}
+
+/// Is there something on the screen that gets older every second?
+pub fn has_ages(app: &App) -> bool {
+    app.machines.iter().any(|m| m.state.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Msg, Options};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::Instant;
+    use tetron_amttui::amt::{Patience, Target, Tools};
+    use tetron_amttui::discover::{Fingerprint, Found, Limits};
+    use tetron_amttui::{hosts, machine::Settings, meshcmd, proc::PrivateDir};
+
+    /// The whole program without a terminal, with the fake machine.
+    struct Lab {
+        app: App,
+        rx: Receiver<Msg>,
+        dir: PrivateDir,
+        size: (usize, usize),
+    }
+
+    impl Lab {
+        fn new(names: &[&str]) -> Lab {
+            let dir = PrivateDir::new().unwrap();
+            let from = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+            // With `cp`, not from here: while this process has the copy open for
+            // writing, a test next to it can start a program, which inherits the
+            // open file, and then Linux refuses to run the script.
+            let ok = std::process::Command::new("cp").args([format!("{from}/fake-meshcmd.sh"), format!("{from}/fake-curl.sh")]).arg(dir.path()).status().unwrap();
+            assert!(ok.success());
+            std::os::unix::fs::symlink(format!("{from}/fixtures"), dir.path().join("fixtures")).unwrap();
+            std::fs::write(dir.path().join("state"), "on").unwrap();
+            let pass = dir.write("pw", b"s3cret\"\\Pw\n").unwrap().display().to_string();
+            let list = dir.path().join("hosts.toml");
+            for n in names {
+                let t = Target { name: n.to_string(), addresses: vec!["192.0.2.1".into()], user: "admin".into(), pass_file: pass.clone(), fingerprint: None, tls: false };
+                hosts::add(&list, &t).unwrap();
+            }
+            let ms = Duration::from_millis;
+            let options = Options {
+                list: list.clone(),
+                tools: Tools { meshcmd: meshcmd::locate(Some(&dir.path().join("fake-meshcmd.sh"))).unwrap(), curl: dir.path().join("fake-curl.sh").display().to_string() },
+                settings: Settings {
+                    limits: Limits { connect: ms(300), ..Limits::default() },
+                    patience: Patience { tries: 2, gap: ms(50), confirm: ms(500), look: ms(20) },
+                    audit_dir: Some(dir.path().join("audit")),
+                    ..Settings::default()
+                },
+                relock: Some(Duration::from_secs(60)),
+                export_dir: Some(dir.path().join("exports")),
+            };
+            let (tx, rx) = mpsc::channel();
+            let machines = if names.is_empty() { vec![] } else { hosts::load(&list).unwrap() };
+            Lab { app: App::new(machines, options, tx), rx, dir, size: (120, 32) }
+        }
+
+        fn shown(&mut self) -> String {
+            let c = draw(&mut self.app, self.size.0, self.size.1);
+            (0..self.size.1).map(|y| c.row(y) + "\n").collect()
+        }
+
+        fn press(&mut self, keys: &str) {
+            for k in keys.chars() {
+                let code = match k {
+                    '\n' => KeyCode::Enter,
+                    '\t' => KeyCode::Tab,
+                    '\x1b' => KeyCode::Esc,
+                    '^' => KeyCode::Up,
+                    '$' => KeyCode::Down,
+                    c => KeyCode::Char(c),
+                };
+                self.app.key(code, KeyModifiers::NONE);
+            }
+        }
+
+        /// Handle messages until the screen shows this text.
+        fn wait_for(&mut self, text: &str) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !self.shown().contains(text) {
+                assert!(Instant::now() < end, "no {text:?} in\n{}", self.shown());
+                if let Ok(m) = self.rx.recv_timeout(Duration::from_millis(50)) {
+                    self.app.on_msg(m);
+                }
+            }
+        }
+
+        fn click(&mut self, label: &str) {
+            let s = self.shown();
+            let (y, x) = s.lines().enumerate().find_map(|(y, l)| l.find(label).map(|x| (y, x))).unwrap_or_else(|| panic!("no {label} in\n{s}"));
+            self.app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x as u16 + 1, row: y as u16, modifiers: KeyModifiers::NONE });
+        }
+
+        fn requests(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("requests")).unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn nothing_is_contacted_before_a_choice() {
+        let mut l = Lab::new(&["nuc1", "lab2"]);
+        let s = l.shown();
+        assert!(s.contains("MACHINES (2)") && s.contains("not connected") && s.contains("NO TLS"), "{s}");
+        l.press("piv");
+        assert!(l.shown().contains("MACHINES (2)"));
+        assert!(l.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn info_after_connect_then_a_power_change() {
+        let mut l = Lab::new(&["nuc1", "lab2"]);
+        l.press("\n");
+        for t in ["INFO: nuc1", "NUC13L3Hv5", "i5-1350P", "Last events", "consent", "16.1.25.2124"] {
+            l.wait_for(t);
+        }
+        // Locked: the menu opens, but nothing can be sent.
+        l.press("p$\n");
+        assert!(l.shown().contains("locked: press u"));
+        // AMT does not offer "on" for a machine that is on.
+        l.press("^\n");
+        assert!(l.shown().contains("does not offer") && l.shown().contains("not now"));
+        // Enter does not confirm, Esc sends nothing.
+        l.press("u$\n\n");
+        assert!(l.shown().contains("Power off (hard): nuc1 (192.0.2.1) now?"), "{}", l.shown());
+        l.press("\x1b");
+        assert!(l.requests().is_empty());
+        // Reset, from the network.
+        l.press("p$$$$$\n^^\n");
+        assert!(l.shown().contains("starts from: network (PXE), once"), "{}", l.shown());
+        l.press("y");
+        l.wait_for("accepted by AMT");
+        assert_eq!(l.requests(), "--reset --bootdevice pxe\n");
+        l.press("p$\ny");
+        l.wait_for("done, confirmed");
+        assert!(l.shown().contains("OFF, 0s ago"), "{}", l.shown());
+        // "On" is offered at once, also before AMT was asked what it offers now.
+        l.wait_for("OFF, ");
+        l.press("p");
+        assert!(!l.shown().contains("not now"), "{}", l.shown());
+        l.press("\x1b");
+        let log = std::fs::read_to_string(l.dir.path().join("audit/audit.log")).unwrap();
+        assert!(log.contains("machine=nuc1 (192.0.2.1) run Reset (hard), next start: network (PXE)"), "{log}");
+        // The other machine was never asked.
+        l.press("m");
+        assert!(l.shown().contains("lab2 not connected"));
+    }
+
+    #[test]
+    fn idle_time_locks_and_closes_the_question() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        l.press("up$\n");
+        assert!(l.shown().contains("UNLOCKED") && l.shown().contains("now?"));
+        l.app.tick(Instant::now() + Duration::from_secs(61));
+        l.press("y");
+        assert!(l.shown().contains("read-only") && l.requests().is_empty());
+    }
+
+    #[test]
+    fn add_edit_and_remove_by_mouse() {
+        let mut l = Lab::new(&[]);
+        assert!(l.shown().contains("The list is empty"));
+        l.click("[ Add ]");
+        l.press("nuc9\t127.15.0.9\t\t\tsecret");
+        assert!(l.shown().contains("******") && !l.shown().contains("secret"));
+        // A bad password file keeps the form open and says why.
+        for _ in 0..6 {
+            l.app.key(KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        l.press("\n");
+        assert!(l.shown().contains("ADD MACHINE"));
+        let pass = l.dir.path().join("pw").display().to_string();
+        l.press("^");
+        l.app.paste(&format!("{pass}\nsecond line"));
+        l.press("\n");
+        l.wait_for("No AMT answers");
+        l.click("[ Save (y) ]");
+        assert!(l.shown().contains("nuc9 added to the list"));
+        assert_eq!(hosts::load(&l.dir.path().join("hosts.toml")).unwrap()[0].addresses, ["127.15.0.9"]);
+        // Without a certificate the password is not sent.
+        l.press("\n");
+        l.wait_for("NO CERT YET");
+        assert!(l.shown().contains("Password not sent. Key c"));
+        l.press("m");
+        l.click("[ Remove ]");
+        l.press("y");
+        assert!(l.shown().contains("The list is empty"));
+        assert_eq!(hosts::load(&l.dir.path().join("hosts.toml")).unwrap(), []);
+    }
+
+    #[test]
+    fn a_machine_that_moved_is_updated_from_the_scan() {
+        let mut l = Lab::new(&["nuc1"]);
+        let f = Fingerprint::parse(&"ab".repeat(32)).unwrap();
+        (l.app.machines[0].target.fingerprint, l.app.machines[0].target.tls) = (Some(f), true);
+        let found = |a: &str, c| Found { address: a.into(), certificate: c, version: Some("16.1".into()) };
+        let list = vec![found("192.0.2.7", Some(f)), found("192.0.2.8", None)];
+        l.app.mode = Mode::Found { network: "192.0.2.0/24".into(), list, at: 0 };
+        let s = l.shown();
+        assert!(s.contains("nuc1, MOVED HERE") && s.contains("new, NO TLS"), "{s}");
+        l.press("\n");
+        assert_eq!(hosts::load(&l.dir.path().join("hosts.toml")).unwrap()[0].addresses, ["192.0.2.7", "192.0.2.1"]);
+    }
+
+    #[test]
+    fn another_certificate_is_named_as_such() {
+        let mut l = Lab::new(&["nuc1"]);
+        let (a, b) = (Fingerprint::parse(&"ab".repeat(32)).unwrap(), Fingerprint::parse(&"cd".repeat(32)).unwrap());
+        (l.app.machines[0].target.fingerprint, l.app.machines[0].target.tls) = (Some(a), true);
+        let target = l.app.machines[0].target.clone();
+        l.press("c");
+        // The answer of the thread, without waiting for it.
+        let draft = crate::app::Draft::of(&target);
+        l.app.on_msg(Msg::Identified(Box::new(draft), Some(Found { address: "192.0.2.1".into(), certificate: Some(b), version: None })));
+        let s = l.shown();
+        assert!(s.contains("ANOTHER CERTIFICATE THAN BEFORE") && s.contains("does not say that it is AMT"), "{s}");
+        l.press("y");
+        assert_eq!(hosts::load(&l.dir.path().join("hosts.toml")).unwrap()[0].fingerprint, Some(b));
+    }
+
+    #[test]
+    fn events_filter_and_export() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("Last events");
+        l.press("v/video\n");
+        let s = l.shown();
+        assert!(s.contains("No video device") && !s.contains("USB resource"), "{s}");
+        l.press("e");
+        let file = std::fs::read_dir(l.dir.path().join("exports")).unwrap().next().unwrap().unwrap().path();
+        assert!(std::fs::read_to_string(file).unwrap().contains("No video device"));
+    }
+
+    /// No size and no dialog may crash the drawing.
+    #[test]
+    fn every_size_draws() {
+        let mut l = Lab::new(&["nuc1", "a-machine-with-a-very-long-name", "lab3"]);
+        l.press("\n");
+        l.wait_for("Last events");
+        for keys in ["", "p", "\x1b?", "\x1bv", "\t", "\x1bm", "a", "\x1bs", "\x1bx", "\x1bd"] {
+            l.press(keys);
+            for w in [1, 39, 40, 60, 96, 97, 119, 120, 200] {
+                for h in [1, 11, 12, 24, 60] {
+                    let c = draw(&mut l.app, w, h);
+                    assert_eq!((c.w, c.h), (w, h));
+                }
+            }
+        }
+        assert_eq!([short(Duration::from_secs(4)), short(Duration::from_secs(130)), short(Duration::from_secs(11100))], ["4s", "2m10s", "3h5m"]);
+    }
+}

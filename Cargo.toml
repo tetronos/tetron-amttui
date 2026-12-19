@@ -10,6 +10,7 @@ keywords = ["amt", "vpro", "tui", "intel"]
 publish = false
 
 [dependencies]
+crossterm = "0.29"
 libc = "0.2.191"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 

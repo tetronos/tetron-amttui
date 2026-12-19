@@ -7,7 +7,7 @@
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -108,12 +108,42 @@ pub fn run(cmd: &mut Command, input: &[u8], limit: Duration) -> Result<Output, F
 ///
 /// It lies below `XDG_RUNTIME_DIR` where there is one: that is memory, not
 /// disk, so a password does not survive a crash and a restart.
+///
+/// The name holds our process number. If the program is killed, the next start
+/// can tell that nobody uses the folder any more, see `sweep`.
 pub struct PrivateDir(PathBuf);
+
+const DIR_NAME: &str = "tetron-amttui-";
+
+fn dir_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(std::env::temp_dir)
+}
+
+/// Delete private folders of copies of this program that were killed, because
+/// a password may be in them. Called once at the start.
+pub fn sweep() {
+    sweep_in(&dir_base());
+}
+
+fn sweep_in(base: &Path) {
+    let me = unsafe { libc::getuid() };
+    for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let pid = name.to_str().and_then(|n| n.strip_prefix(DIR_NAME)?.split('-').next()?.parse::<u32>().ok());
+        // `symlink_metadata`: only a real folder of this user, not a link.
+        let ours = std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir() && m.uid() == me);
+        if let Some(pid) = pid
+            && ours
+            && !Path::new(&format!("/proc/{pid}")).exists()
+        {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
 
 impl PrivateDir {
     pub fn new() -> std::io::Result<PrivateDir> {
-        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(std::env::temp_dir);
-        let mut name = base.join("tetron-amttui-XXXXXX").as_os_str().as_bytes().to_vec();
+        let mut name = dir_base().join(format!("{DIR_NAME}{}-XXXXXX", std::process::id())).as_os_str().as_bytes().to_vec();
         name.push(0);
         // mkdtemp picks a free name and creates the folder with mode 0700 in
         // one step, so nobody can put something in its place before us.
@@ -145,7 +175,6 @@ impl Drop for PrivateDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
 
     fn sh(script: &str, input: &[u8], ms: u64) -> Result<Output, Failed> {
         run(Command::new("sh").args(["-c", script]), input, Duration::from_millis(ms))
@@ -176,6 +205,18 @@ mod tests {
     fn missing_program() {
         let r = run(&mut Command::new("/no/such/program"), b"", Duration::from_secs(1));
         assert!(matches!(r, Err(Failed::Start(m)) if m.contains("/no/such/program")));
+    }
+
+    #[test]
+    fn only_folders_of_dead_programs_are_swept() {
+        let d = PrivateDir::new().unwrap();
+        // Process numbers end far below this one.
+        let (dead, alive, other) = ("tetron-amttui-4294967295-abc", format!("{DIR_NAME}{}-abc", std::process::id()), "something-else");
+        for n in [dead, &alive, other] {
+            std::fs::create_dir(d.path().join(n)).unwrap();
+        }
+        sweep_in(d.path());
+        assert!(!d.path().join(dead).exists() && d.path().join(alive).exists() && d.path().join(other).exists());
     }
 
     #[test]

@@ -6,10 +6,13 @@
 //! question. AMT counts failed logins and reports an attack after some.
 
 use crate::discover::{self, Fingerprint, Limits, Search};
+use crate::inventory::Inventory;
 use crate::meshcmd::{self, Action, Login, Reply, Tool};
 use crate::proc::Failed;
 use crate::wsman::{self, Client};
 use std::fmt;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// A machine from the host list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +48,12 @@ pub enum Error {
     LoginRefused,
     /// It was there, but did not answer in time.
     NoAnswer(String),
+    /// AMT said no, and nothing was changed.
+    Refused(String),
+    /// A change was sent, and we do not know whether it happened.
+    Unknown(String),
+    /// AMT accepted a change, but the new state was not seen.
+    Unconfirmed(String),
     /// An answer we do not understand.
     Unexpected(String),
     /// A problem on this computer.
@@ -59,6 +68,9 @@ impl fmt::Display for Error {
             Error::NotPinned => write!(f, "no certificate accepted for this machine yet. Password not sent."),
             Error::LoginRefused => write!(f, "AMT refused the login. Check the user and the password file."),
             Error::NoAnswer(m) => write!(f, "AMT did not answer: {m}"),
+            Error::Refused(m) => write!(f, "AMT did not do it: {m}"),
+            Error::Unknown(m) => write!(f, "not certain whether it was done, look at the machine: {m}"),
+            Error::Unconfirmed(m) => write!(f, "accepted by AMT, but not confirmed: {m}"),
             Error::Unexpected(m) => write!(f, "unexpected answer: {m}"),
             Error::Local(m) => write!(f, "{m}"),
         }
@@ -122,6 +134,138 @@ pub struct Link<'a> {
     limits: Limits,
     address: String,
     password: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    On,
+    Off,
+    Cycle,
+    Reset,
+}
+
+impl PowerAction {
+    pub const ALL: [PowerAction; 4] = [PowerAction::On, PowerAction::Off, PowerAction::Cycle, PowerAction::Reset];
+
+    /// The number AMT uses, as in `Capabilities::power`.
+    pub fn number(self) -> u8 {
+        match self {
+            PowerAction::On => 2,
+            PowerAction::Off => 8,
+            PowerAction::Cycle => 5,
+            PowerAction::Reset => 10,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PowerAction::On => "Power on",
+            PowerAction::Off => "Power off (hard)",
+            PowerAction::Cycle => "Power cycle",
+            PowerAction::Reset => "Reset (hard)",
+        }
+    }
+
+    /// The state the machine is in afterwards.
+    pub fn goal(self) -> Power {
+        if self == PowerAction::Off { Power::Off } else { Power::On }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            PowerAction::On => "--poweron",
+            PowerAction::Off => "--poweroff",
+            PowerAction::Cycle => "--powercycle",
+            PowerAction::Reset => "--reset",
+        }
+    }
+}
+
+/// What the machine starts from next time, once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootDevice {
+    Normal,
+    Network,
+    Disk,
+    BiosSetup,
+}
+
+impl BootDevice {
+    pub const ALL: [BootDevice; 4] = [BootDevice::Normal, BootDevice::Network, BootDevice::Disk, BootDevice::BiosSetup];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BootDevice::Normal => "normal",
+            BootDevice::Network => "network (PXE)",
+            BootDevice::Disk => "disk",
+            BootDevice::BiosSetup => "BIOS setup",
+        }
+    }
+
+    /// The name in `Capabilities::boot`, or `None` if it always works.
+    pub fn needs(self) -> Option<&'static str> {
+        match self {
+            BootDevice::Normal => None,
+            BootDevice::Network => Some("ForcePXEBoot"),
+            BootDevice::Disk => Some("ForceHardDriveBoot"),
+            BootDevice::BiosSetup => Some("BIOSSetup"),
+        }
+    }
+
+    fn word(self) -> Option<&'static str> {
+        match self {
+            BootDevice::Normal => None,
+            BootDevice::Network => Some("pxe"),
+            BootDevice::Disk => Some("hdd"),
+            BootDevice::BiosSetup => Some("bios"),
+        }
+    }
+}
+
+/// How patient a power change is.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    /// How often to ask while AMT says it is not ready.
+    pub tries: u32,
+    /// Wait between two of these.
+    pub gap: Duration,
+    /// Time for the machine to reach the new state.
+    pub confirm: Duration,
+    /// Wait between two looks at the state.
+    pub look: Duration,
+}
+
+impl Default for Patience {
+    /// On the test machine AMT was not ready for up to 80 s after a console
+    /// session had ended, so it is asked for two minutes. After a reset AMT was
+    /// once away for more than two minutes.
+    fn default() -> Self {
+        let s = Duration::from_secs;
+        Patience { tries: 9, gap: s(15), confirm: s(180), look: s(3) }
+    }
+}
+
+/// What `meshcmd` said to a power change.
+enum Said {
+    Done,
+    /// Nothing was changed, asking again can help.
+    NotReady(String),
+    /// Nothing was changed, asking again does not help.
+    No(String),
+}
+
+/// Sort the words of `meshcmd` for a power change. See `performAmtPowerAction`
+/// in `meshcmd.js`. Only `SUCCESS` means that the request was accepted.
+fn parse_change(text: &str) -> Said {
+    let line = text.trim().lines().last().unwrap_or_default().trim().to_string();
+    // These steps come before the power request, and they fail when the
+    // connection breaks between two steps.
+    let before = ["Unable to get AMT_BootSettingData", "failed"];
+    match line.as_str() {
+        "SUCCESS" => Said::Done,
+        l if l.contains("NOT READY") || l.contains("NOT_READY") || before.iter().any(|b| l.contains(b)) => Said::NotReady(line),
+        _ => Said::No(line),
+    }
 }
 
 /// Find the machine, check who it is, then log in once.
@@ -209,6 +353,101 @@ impl Link<'_> {
         parse_power(&text).ok_or_else(|| unexpected(&text))
     }
 
+    /// Look for the machine again. Its address can change with every power
+    /// change, because AMT and the system share a cable but not an address.
+    fn find_again(&mut self) -> Result<(), Error> {
+        let Some(want) = self.target.fingerprint.filter(|_| self.target.tls) else { return Ok(()) };
+        match discover::find(&self.target.addresses, want, &self.limits) {
+            Search::Found(a) => {
+                self.address = a;
+                Ok(())
+            }
+            Search::Nothing => Err(Error::NotFound),
+            Search::WrongCertificate { address, seen } => Err(Error::WrongCertificate { address, seen }),
+        }
+    }
+
+    /// Read the state until it is the wanted one or the time is over. AMT is
+    /// often away for some seconds after a power change, so errors are not the
+    /// end. Gives the last answer.
+    fn wait_for(&mut self, want: &Power, p: &Patience, go_on: &dyn Fn() -> bool) -> Result<Power, Error> {
+        let end = Instant::now() + p.confirm;
+        loop {
+            let seen = self.power_state();
+            let last = Instant::now() >= end || !go_on();
+            match &seen {
+                Ok(s) if s == want => return seen,
+                // A password must not be tried again and again.
+                Err(Error::LoginRefused) => return seen,
+                _ if last => return seen,
+                Err(_) => {
+                    let _ = self.find_again();
+                }
+                Ok(_) => {}
+            }
+            thread::sleep(p.look);
+        }
+    }
+
+    /// Change the power state, and look whether it happened. `step` is told
+    /// what is going on. `go_on` is asked before every new attempt: `false`
+    /// stops there. The answer is a line for the user.
+    ///
+    /// The rule against doing it twice: a request is only repeated when AMT
+    /// said no, or when the state shows that it did not happen.
+    pub fn set_power(&mut self, a: PowerAction, boot: BootDevice, p: &Patience, step: &dyn Fn(String), go_on: &dyn Fn() -> bool) -> Result<String, Error> {
+        let goal = a.goal();
+        // On and off can be seen in the state, so they can be checked after a
+        // lost answer. A reset leaves the machine on, as it was before.
+        let visible = matches!(a, PowerAction::On | PowerAction::Off);
+        let mut try_nr = 1;
+        loop {
+            step(format!("{}: sending (try {try_nr})", a.label()));
+            let why = match self.ask(Action::SetPower { flag: a.flag(), boot: boot.word() }).map(|t| parse_change(&t)) {
+                Ok(Said::Done) => break,
+                Ok(Said::No(m)) => return Err(Error::Refused(m)),
+                Ok(Said::NotReady(m)) => m,
+                // The request may have arrived although the answer did not.
+                Err(Error::NoAnswer(m)) if visible => {
+                    step(format!("{}: no answer, looking at the state", a.label()));
+                    if self.wait_for(&goal, &Patience { confirm: p.gap, ..*p }, go_on)? == goal {
+                        return Ok(format!("{}: done, confirmed", a.label()));
+                    }
+                    m
+                }
+                Err(Error::NoAnswer(m)) => return Err(Error::Unknown(m)),
+                Err(e) => return Err(e),
+            };
+            if try_nr >= p.tries || !go_on() {
+                return Err(Error::Refused(format!("{why} ({try_nr} tries)")));
+            }
+            step(format!("AMT did not accept it ({why}), trying again (try {} of {})", try_nr + 1, p.tries));
+            // In short pieces, so that quitting does not have to wait for it.
+            let until = Instant::now() + p.gap;
+            while Instant::now() < until && go_on() {
+                thread::sleep(p.look.min(p.gap));
+            }
+            if !go_on() {
+                return Err(Error::Refused(format!("{why}, stopped")));
+            }
+            try_nr += 1;
+        }
+        step(format!("{}: accepted, looking at the state", a.label()));
+        thread::sleep(p.look);
+        match self.wait_for(&goal, p, go_on) {
+            Ok(s) if s == goal && visible => Ok(format!("{}: done, confirmed", a.label())),
+            Ok(s) if s == goal => Ok(format!("{}: accepted by AMT, the machine is on", a.label())),
+            Ok(s) => Err(Error::Unconfirmed(format!("the state is {s:?}"))),
+            Err(e) => Err(Error::Unconfirmed(format!("{e}"))),
+        }
+    }
+
+    pub fn inventory(&self) -> Result<Inventory, Error> {
+        self.check_certificate()?;
+        let (c, user, pw) = (self.client(), &self.target.user, &self.password);
+        crate::inventory::read(&c, user, pw).map_err(Error::from)
+    }
+
     pub fn features(&self) -> Result<Features, Error> {
         let text = self.ask(Action::Features)?;
         let f = parse_features(&text);
@@ -230,7 +469,7 @@ impl Link<'_> {
         let power = c.list(user, pw, "CIM_AssociatedPowerManagementService")?;
         let boot = c.get(user, pw, "AMT_BootCapabilities")?;
         Ok(Capabilities {
-            power: power.iter().filter(|(k, _)| k == "AvailableRequestedPowerStates").filter_map(|(_, v)| v.parse().ok()).collect(),
+            power: power.iter().flatten().filter(|(k, _)| k == "AvailableRequestedPowerStates").filter_map(|(_, v)| v.parse().ok()).collect(),
             boot: boot.into_iter().filter(|(_, v)| v == "true").map(|(k, _)| k).collect(),
         })
     }
@@ -292,6 +531,16 @@ mod tests {
         assert_eq!(parse_power("Current power state: Soft off\n"), Some(Power::Off));
         assert_eq!(parse_power("Current power state: Main bus reset"), Some(Power::Other("Main bus reset".into())));
         assert_eq!(parse_power("Connecting..."), None);
+    }
+
+    #[test]
+    fn answers_to_a_power_change() {
+        assert!(matches!(parse_change("SUCCESS\n"), Said::Done));
+        assert!(matches!(parse_change("NOT READY\n"), Said::NotReady(_)));
+        assert!(matches!(parse_change("PUT AMT_BootSettingData failed."), Said::NotReady(_)));
+        assert!(matches!(parse_change("(2) Change Boot Order returns INVALID_PARAMETER"), Said::No(_)));
+        // The answer to a question must never count as a change.
+        assert!(matches!(parse_change("Current power state: Power on"), Said::No(_)));
     }
 
     #[test]

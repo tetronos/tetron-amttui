@@ -8,7 +8,7 @@
 use crate::proc;
 use crate::wsman;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -51,14 +51,15 @@ pub struct Limits {
     pub tls: Duration,
     /// Wait between the two checks of an address, see `find`.
     pub settle: Duration,
-    /// For one question to AMT.
+    /// For one question to AMT. While the machine is off, the whole event log
+    /// took 16 s on the test machine.
     pub action: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         let s = Duration::from_secs;
-        Limits { connect: s(3), tls: s(8), settle: s(3), action: s(20) }
+        Limits { connect: s(3), tls: s(8), settle: s(3), action: s(40) }
     }
 }
 
@@ -163,7 +164,7 @@ pub fn scan(network: &str, curl: &str, limits: &Limits) -> Result<Vec<Found>, St
     let mut found = vec![];
     for group in all.chunks(AT_ONCE) {
         let hits: Vec<Option<Found>> = thread::scope(|s| {
-            let jobs: Vec<_> = group.iter().map(|ip| s.spawn(move || probe(*ip, curl, limits))).collect();
+            let jobs: Vec<_> = group.iter().map(|ip| s.spawn(move || identify(&ip.to_string(), curl, limits))).collect();
             jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
         });
         found.extend(hits.into_iter().flatten());
@@ -171,9 +172,10 @@ pub fn scan(network: &str, curl: &str, limits: &Limits) -> Result<Vec<Found>, St
     Ok(found)
 }
 
-/// Is there AMT at one address? TLS first: where both are open, it is better.
-fn probe(ip: Ipv4Addr, curl: &str, limits: &Limits) -> Option<Found> {
-    let address = IpAddr::from(ip).to_string();
+/// Is there AMT at one address, and which? No login is sent. TLS first: where
+/// both are open, it is better.
+pub fn identify(address: &str, curl: &str, limits: &Limits) -> Option<Found> {
+    let address = address.to_string();
     let version = |tls| wsman::Client { curl, address: &address, tls, limit: limits.action }.version().ok().flatten();
     if let Some(f) = fingerprint(&address, limits) {
         return Some(Found { version: version(true), certificate: Some(f), address });

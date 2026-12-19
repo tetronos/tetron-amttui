@@ -15,8 +15,9 @@ use std::time::Duration;
 /// This setting file allows it. It is given to our own `curl` only.
 const OPENSSL_CONF: &str = "openssl_conf = c\n[c]\nssl_conf = s\n[s]\nsystem_default = d\n[d]\nOptions = UnsafeLegacyServerConnect\n";
 
-/// Most rounds for one list. Each brings up to 99 entries.
-const PULLS_MAX: usize = 20;
+/// Most rounds for one list. AMT often gives a single entry in each, although
+/// it is asked for 99.
+const PULLS_MAX: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -133,9 +134,9 @@ impl Client<'_> {
         Ok(fields(&self.post(user, password, &envelope(TRANSFER_GET, class, ""))?))
     }
 
-    /// Read all entries of a class. AMT gives a ticket first (Enumerate), and
+    /// Read all entries of a class, each with its own fields. AMT gives a ticket first (Enumerate), and
     /// then the entries in portions for that ticket (Pull).
-    pub fn list(&self, user: &str, password: &str, class: &str) -> Result<Vec<Field>, Error> {
+    pub fn list(&self, user: &str, password: &str, class: &str) -> Result<Vec<Vec<Field>>, Error> {
         let mut reply = self.post(user, password, &envelope(ENUMERATE, class, "<n:Enumerate/>"))?;
         let mut all = vec![];
         for _ in 0..PULLS_MAX {
@@ -144,7 +145,7 @@ impl Client<'_> {
             };
             let body = format!("<n:Pull><n:EnumerationContext>{}</n:EnumerationContext><n:MaxElements>99</n:MaxElements></n:Pull>", escape(&ticket));
             reply = self.post(user, password, &envelope(PULL, class, &body))?;
-            all.extend(fields(&reply).into_iter().filter(|(k, _)| k != "EnumerationContext"));
+            all.extend(items(&reply));
             if reply.contains("EndOfSequence") {
                 return Ok(all);
             }
@@ -179,6 +180,27 @@ pub fn fields(xml: &str) -> Vec<Field> {
     out
 }
 
+/// The entries of a list: the elements directly inside `Items`.
+fn items(xml: &str) -> Vec<Vec<Field>> {
+    // `:Items>` ends the opening and the closing tag, so every second piece
+    // between them is the inside.
+    xml.split(":Items>").skip(1).step_by(2).flat_map(entries).collect()
+}
+
+fn entries(mut rest: &str) -> Vec<Vec<Field>> {
+    let mut out = vec![];
+    // Each entry runs from its opening tag to the closing tag of that name. The
+    // first thing that is not an opening tag is the end.
+    while let Some(open) = rest.trim_start().strip_prefix('<').filter(|o| !o.starts_with('/')) {
+        let name = open.split(['>', ' ']).next().unwrap_or_default();
+        let close = format!("</{name}>");
+        let Some(end) = open.find(&close) else { break };
+        out.push(fields(&open[..end]));
+        rest = &open[end + close.len()..];
+    }
+    out
+}
+
 /// `&amp;` comes last here and first in `escape`, or text like `&amp;lt;` would
 /// be changed twice.
 fn unescape(s: &str) -> String {
@@ -208,12 +230,20 @@ mod tests {
     }
 
     #[test]
+    fn entries_of_a_list_stay_apart() {
+        let i = items("<a:Body><g:Items><h:A><h:x>1</h:x></h:A><h:B z=\"1\"><h:x>2</h:x><h:y></h:y></h:B></g:Items><g:End/></a:Body>");
+        assert_eq!(i.len(), 2);
+        assert_eq!((value(&i[0], "x"), value(&i[1], "x"), value(&i[1], "y")), (Some("1"), Some("2"), Some("")));
+        assert!(items("<g:Items></g:Items>").is_empty());
+    }
+
+    #[test]
     fn login_version_and_list() {
         // The fake knows one good password and checks its own arguments.
         let good = "s3cret\"\\Pw";
         assert!(ask("192.0.2.1").get("admin", good, "AMT_BootCapabilities").unwrap().contains(&("IDER".into(), "true".into())));
         assert_eq!(ask("192.0.2.1").get("admin", "wrong", "AMT_BootCapabilities"), Err(Error::LoginRefused));
-        assert_eq!(value(&ask("192.0.2.1").list("admin", good, "CIM_AssociatedPowerManagementService").unwrap(), "PowerState"), Some("2"));
+        assert_eq!(value(&ask("192.0.2.1").list("admin", good, "CIM_AssociatedPowerManagementService").unwrap()[0], "PowerState"), Some("2"));
         assert_eq!(ask("192.0.2.1").version(), Ok(Some("16.1.25.2124".into())));
         assert_eq!(ask("not-amt.example").version(), Ok(None));
         assert!(matches!(ask("away.example").version(), Err(Error::NoAnswer(_))));
