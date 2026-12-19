@@ -1,0 +1,5 @@
+User Consent         : None
+Redirection Port     : Enabled
+Serial-over-LAN      : Enabled
+IDE Redirection      : Enabled
+Remote desktop (KVM) : Enabled

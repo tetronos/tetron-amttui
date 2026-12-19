@@ -1,0 +1,18 @@
+[package]
+name = "tetron-amttui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Terminal UI for Intel AMT (vPro) machines"
+license = "MPL-2.0"
+repository = "https://github.com/tetronos/tetron-amttui"
+keywords = ["amt", "vpro", "tui", "intel"]
+publish = false
+
+[dependencies]
+libc = "0.2.191"
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+
+[profile.release]
+lto = "thin"
+strip = true
