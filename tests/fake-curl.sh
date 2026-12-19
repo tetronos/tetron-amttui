@@ -14,6 +14,13 @@ if has 'dump-header'; then
   printf '\n401'; exit
 fi
 has 'user = "admin:s3cret\"\\Pw"' || { printf '\n401'; exit; }
+# Settings for the next start. Each step is noted beside this script.
+for step in ChangeBootOrder SetBootConfigRole transfer/Put; do
+  if has "/$step<"; then
+    [ -f "$here/state" ] && echo "$step" >>"$here/requests"
+    printf '<a:Body><g:X_OUTPUT><g:ReturnValue>0</g:ReturnValue></g:X_OUTPUT></a:Body>\n200'; exit
+  fi
+done
 if has 'enumeration/Enumerate<'; then
   printf '<a:Body><g:EnumerateResponse><g:EnumerationContext>7</g:EnumerationContext></g:EnumerateResponse></a:Body>\n200'; exit
 fi

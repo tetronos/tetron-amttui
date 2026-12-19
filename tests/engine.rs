@@ -6,8 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use tetron_amttui::amt::{self, BootDevice, Error, Patience, Power, PowerAction, Target, Tools};
+use tetron_amttui::amt::{self, BootDevice, Error, Patience, Power, PowerAction, Step, Target, Tools};
 use tetron_amttui::discover::{self, Fingerprint, Limits};
+use tetron_amttui::console::{self, Console};
 use tetron_amttui::machine::{self, Command as Ask, News, Settings, State};
 use tetron_amttui::{meshcmd, proc::PrivateDir};
 
@@ -188,7 +189,7 @@ impl Lab {
     fn change(&self, a: PowerAction, boot: BootDevice) -> Result<String, Error> {
         let t = self.target();
         let mut link = amt::connect(&t, &self.tools, &limits()).unwrap();
-        link.set_power(a, boot, &patience(), &|_| {}, &|| true)
+        link.set_power(a, boot, &patience(), &|_: Step| {}, &|| true)
     }
 }
 
@@ -204,6 +205,10 @@ fn power_change_is_confirmed_by_the_state() {
     assert!(lab.change(PowerAction::On, BootDevice::Network).unwrap().contains("confirmed"));
     assert!(lab.change(PowerAction::Reset, BootDevice::BiosSetup).unwrap().contains("accepted by AMT"));
     assert_eq!(lab.requests(), ["--poweroff", "--poweron --bootdevice pxe", "--reset --bootdevice bios"]);
+    // The boot menu on the console: settings first, then a reset without a device.
+    let lab = Lab::new("on", "");
+    assert!(lab.change(PowerAction::Reset, BootDevice::OnConsole).is_ok());
+    assert_eq!(lab.requests(), ["ChangeBootOrder", "transfer/Put", "SetBootConfigRole", "--reset"]);
 }
 
 #[test]
@@ -319,4 +324,111 @@ fn worker_does_not_repeat_a_wrong_password() {
     let (_h, rx) = worker(&lab, Target { tls: false, ..target(&lab.dir, &["192.0.2.1"], None, "wrong") }, None);
     until(&rx, |n| matches!(n, News::State(State::Stopped(Error::LoginRefused))).then_some(()));
     assert!(rx.recv_timeout(Duration::from_millis(600)).is_err(), "it must wait for the user");
+}
+
+// ----- console ----------------------------------------------------------------
+
+fn console(lab: &Lab, t: Target, change: impl Fn(&mut console::Settings)) -> Console {
+    let ms = Duration::from_millis;
+    let mut s = console::Settings { retry: (ms(30), ms(100)), open: ms(400), silent: ms(1000), ..console::Settings::default() };
+    change(&mut s);
+    Console::open(t, lab.tools.clone(), limits(), s)
+}
+
+/// With TLS, so that no real AMT port is needed on this computer.
+fn console_lab(address: &str) -> (Lab, Amt, Target) {
+    let lab = Lab::new("on", "");
+    certificate(lab.dir.path(), "a");
+    let (server, want) = serve(lab.dir.path(), "a", address);
+    let t = target(&lab.dir, &[address], Some(want), GOOD);
+    (lab, server, t)
+}
+
+fn shows(c: &Console, text: &str) {
+    let t = Instant::now();
+    while !c.text().join("\n").contains(text) {
+        assert!(t.elapsed() < Duration::from_secs(10), "no {text:?} in {:?}, {:?}", c.text(), c.state());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn reaches(c: &Console, what: &str, ok: impl Fn(&console::State) -> bool) {
+    let t = Instant::now();
+    while !ok(&c.state()) {
+        assert!(t.elapsed() < Duration::from_secs(10), "not {what}: {:?}", c.state());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn ends(c: &Console) {
+    c.stop();
+    let t = Instant::now();
+    while !c.finished() {
+        assert!(t.elapsed() < Duration::from_secs(5), "the console does not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn console_types_and_opens_again_after_a_loss() {
+    let (lab, _server, t) = console_lab("127.16.0.2");
+    let c = console(&lab, t, |_| {});
+    shows(&c, "testbox login:");
+    // The messages of meshcmd are not shown, and Ctrl-C reaches the machine.
+    assert!(!c.text().join("").contains("Connect") && c.text()[0].starts_with("testbox"), "{:?}", c.text());
+    c.send(b"ro\x03ot\r".to_vec());
+    shows(&c, "ro^Cot^M");
+    std::thread::sleep(Duration::from_millis(600));
+    std::fs::write(lab.dir.path().join("drop"), "").unwrap();
+    shows(&c, "--- connection lost");
+    assert!(!c.text().join("").contains("Disconnected"), "{:?}", c.text());
+    shows(&c, "--- open again");
+    // The old text stays.
+    shows(&c, "ro^Cot^M");
+    ends(&c);
+    assert_eq!(lab.requests(), ["console open", "console dropped", "console open", "console closed"]);
+}
+
+#[test]
+fn console_that_is_busy_or_stuck() {
+    let (lab, _server, t) = console_lab("127.17.0.2");
+    let f = |n: &str| lab.dir.path().join(n);
+    std::fs::write(f("busy"), "").unwrap();
+    let c = console(&lab, t, |_| {});
+    reaches(&c, "waiting", |s| matches!(s, console::State::Waiting { why, tries: 2.. } if why.contains("only one")));
+    // Nothing typed meanwhile may arrive later.
+    c.send(b"reboot\r".to_vec());
+    std::fs::write(f("stuck"), "").unwrap();
+    reaches(&c, "no answer", |s| matches!(s, console::State::Waiting { why, .. } if why == "no answer"));
+    std::fs::remove_file(f("stuck")).unwrap();
+    std::fs::remove_file(f("busy")).unwrap();
+    shows(&c, "testbox login:");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!c.text().join("").contains("reboot"));
+    ends(&c);
+}
+
+#[test]
+fn console_pauses_for_a_power_change() {
+    let (lab, _server, t) = console_lab("127.18.0.2");
+    let c = console(&lab, t, |_| {});
+    shows(&c, "testbox login:");
+    c.pause(true);
+    reaches(&c, "paused", |s| *s == console::State::Paused);
+    assert_eq!(lab.requests(), ["console open", "console closed"]);
+    c.pause(false);
+    shows(&c, "--- open again");
+    ends(&c);
+}
+
+#[test]
+fn console_needs_the_right_machine_and_user() {
+    let (lab, _server, t) = console_lab("127.19.0.2");
+    let other = Fingerprint::parse(&"ab".repeat(32)).unwrap();
+    let c = console(&lab, Target { fingerprint: Some(other), ..t.clone() }, |_| {});
+    reaches(&c, "refused", |s| matches!(s, console::State::Waiting { why, .. } if why.contains("password not sent")));
+    ends(&c);
+    let c = console(&lab, Target { user: "operator".into(), ..t }, |_| {});
+    reaches(&c, "failed", |s| matches!(s, console::State::Failed(why) if why.contains("only for the AMT user admin")));
+    assert!(lab.requests().is_empty());
 }

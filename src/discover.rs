@@ -64,7 +64,7 @@ impl Default for Limits {
 }
 
 /// Does this port accept a connection? Tries every address of a name.
-fn port_open(address: &str, port: u16, limit: Duration) -> bool {
+pub fn port_open(address: &str, port: u16, limit: Duration) -> bool {
     let Ok(all) = (address, port).to_socket_addrs() else { return false };
     all.into_iter().any(|a: SocketAddr| TcpStream::connect_timeout(&a, limit).is_ok())
 }

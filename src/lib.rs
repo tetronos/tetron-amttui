@@ -11,11 +11,13 @@
 //! - `inventory`: the hardware of a machine
 //! - `amt`: what a machine is, says and can be told, built from those above
 //! - `machine`: one background worker for each machine in use
+//! - `console`: the text console of a machine, serial over LAN
 //! - `audit`: the record of every change
 //! - `proc`: starts every outside program, with a time limit
 
 pub mod amt;
 pub mod audit;
+pub mod console;
 pub mod discover;
 pub mod hosts;
 pub mod inventory;

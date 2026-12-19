@@ -12,8 +12,9 @@
 
 use crate::proc::{self, Failed, PrivateDir};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::fs::File;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 /// Versions this program was tested with, with the SHA-256 of the file.
 /// Both can be built again byte for byte from the published sources.
@@ -117,20 +118,74 @@ fn json(s: &str) -> String {
     out + "\""
 }
 
-/// Run one short action and wait for its end.
-pub fn run(tool: &Tool, login: Login, action: Action, limit: Duration) -> Result<Reply, Failed> {
+/// A private folder with the action file. The password is in it, so it should
+/// be dropped as soon as `meshcmd` does not need it any more.
+fn action_file(login: Login, action: &str) -> Result<(PrivateDir, PathBuf), Failed> {
     let settings = format!(
         "{{\"action\":{},\"hostname\":{},\"username\":{},\"password\":{},\"tls\":{}}}",
-        json(action.name()),
+        json(action),
         json(login.address),
         json(login.user),
         json(login.password),
         login.tls
     );
-    // The folder lives until the end of this function, and with it the file
-    // that holds the password.
     let dir = PrivateDir::new().map_err(|e| Failed::Start(format!("private folder: {e}")))?;
     let file = dir.write("action.json", settings.as_bytes()).map_err(|e| Failed::Start(format!("action file: {e}")))?;
+    Ok((dir, file))
+}
+
+/// The only user `meshcmd` logs in as for the console and for boot media,
+/// whatever it is told (a bug in version 1.2.5).
+pub const CONSOLE_USER: &str = "admin";
+
+/// What it prints once the console is open. Text of the machine follows.
+pub const CONSOLE_STARTED: &str = "Started Serial-over-LAN...";
+
+/// A console session of `meshcmd` in a pseudo-terminal.
+pub struct Session {
+    child: Child,
+    pub terminal: File,
+    /// Holds the password. Drop it when the session has started.
+    pub secret: Option<PrivateDir>,
+}
+
+/// Start a console session. It is open when `CONSOLE_STARTED` was printed.
+pub fn console(tool: &Tool, login: Login, cols: u16, rows: u16) -> Result<Session, Failed> {
+    let (dir, file) = action_file(login, "amtterm")?;
+    let mut cmd = Command::new(&tool.path);
+    cmd.arg("--actionfile").arg(&file).current_dir(dir.path());
+    let (child, terminal) = proc::spawn_in_pty(&mut cmd, cols, rows).map_err(|e| Failed::Start(format!("{}: {e}", tool.path.display())))?;
+    Ok(Session { child, terminal, secret: Some(dir) })
+}
+
+impl Session {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+/// The end of a session: politely, then for sure. `meshcmd` can ignore SIGTERM.
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the process was not waited for, so the number is still its.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Run one short action and wait for its end.
+pub fn run(tool: &Tool, login: Login, action: Action, limit: Duration) -> Result<Reply, Failed> {
+    // The folder lives until the end of this function, and with it the file
+    // that holds the password.
+    let (dir, file) = action_file(login, action.name())?;
     let mut cmd = Command::new(&tool.path);
     cmd.arg("--actionfile").arg(&file).current_dir(dir.path());
     // It takes these two only as arguments, not from the file. They are no

@@ -188,10 +188,13 @@ pub enum BootDevice {
     Network,
     Disk,
     BiosSetup,
+    /// The normal start, with the text of the BIOS and the boot menu on the
+    /// console. AMT does not allow it together with another device.
+    OnConsole,
 }
 
 impl BootDevice {
-    pub const ALL: [BootDevice; 4] = [BootDevice::Normal, BootDevice::Network, BootDevice::Disk, BootDevice::BiosSetup];
+    pub const ALL: [BootDevice; 5] = [BootDevice::Normal, BootDevice::OnConsole, BootDevice::Network, BootDevice::Disk, BootDevice::BiosSetup];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -199,6 +202,7 @@ impl BootDevice {
             BootDevice::Network => "network (PXE)",
             BootDevice::Disk => "disk",
             BootDevice::BiosSetup => "BIOS setup",
+            BootDevice::OnConsole => "normal, boot menu on console",
         }
     }
 
@@ -209,12 +213,14 @@ impl BootDevice {
             BootDevice::Network => Some("ForcePXEBoot"),
             BootDevice::Disk => Some("ForceHardDriveBoot"),
             BootDevice::BiosSetup => Some("BIOSSetup"),
+            BootDevice::OnConsole => Some("SOL"),
         }
     }
 
     fn word(self) -> Option<&'static str> {
         match self {
-            BootDevice::Normal => None,
+            // `meshcmd` can not do the second one, see `prepare`.
+            BootDevice::Normal | BootDevice::OnConsole => None,
             BootDevice::Network => Some("pxe"),
             BootDevice::Disk => Some("hdd"),
             BootDevice::BiosSetup => Some("bios"),
@@ -243,6 +249,14 @@ impl Default for Patience {
         let s = Duration::from_secs;
         Patience { tries: 9, gap: s(15), confirm: s(180), look: s(3) }
     }
+}
+
+/// What is going on during a power change, in words for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Note(String),
+    /// AMT took the request. From now on the machine can start.
+    Accepted(String),
 }
 
 /// What `meshcmd` said to a power change.
@@ -353,6 +367,15 @@ impl Link<'_> {
         parse_power(&text).ok_or_else(|| unexpected(&text))
     }
 
+    /// Settings that have to be made before the power request.
+    fn prepare(&self, boot: BootDevice) -> Result<(), Error> {
+        if boot == BootDevice::OnConsole {
+            self.check_certificate()?;
+            self.client().show_next_start_on_console(&self.target.user, &self.password)?;
+        }
+        Ok(())
+    }
+
     /// Look for the machine again. Its address can change with every power
     /// change, because AMT and the system share a cable but not an address.
     fn find_again(&mut self) -> Result<(), Error> {
@@ -395,21 +418,29 @@ impl Link<'_> {
     ///
     /// The rule against doing it twice: a request is only repeated when AMT
     /// said no, or when the state shows that it did not happen.
-    pub fn set_power(&mut self, a: PowerAction, boot: BootDevice, p: &Patience, step: &dyn Fn(String), go_on: &dyn Fn() -> bool) -> Result<String, Error> {
+    pub fn set_power(&mut self, a: PowerAction, boot: BootDevice, p: &Patience, step: &dyn Fn(Step), go_on: &dyn Fn() -> bool) -> Result<String, Error> {
         let goal = a.goal();
         // On and off can be seen in the state, so they can be checked after a
         // lost answer. A reset leaves the machine on, as it was before.
         let visible = matches!(a, PowerAction::On | PowerAction::Off);
         let mut try_nr = 1;
         loop {
-            step(format!("{}: sending (try {try_nr})", a.label()));
-            let why = match self.ask(Action::SetPower { flag: a.flag(), boot: boot.word() }).map(|t| parse_change(&t)) {
+            step(Step::Note(format!("{}: sending (try {try_nr})", a.label())));
+            let said = match self.prepare(boot) {
+                Ok(()) => self.ask(Action::SetPower { flag: a.flag(), boot: boot.word() }).map(|t| parse_change(&t)),
+                // The power request was not sent yet. So asking again is safe,
+                // also for a reset.
+                Err(Error::NoAnswer(m)) => Ok(Said::NotReady(m)),
+                Err(Error::Unexpected(m)) => Ok(Said::No(m)),
+                Err(e) => Err(e),
+            };
+            let why = match said {
                 Ok(Said::Done) => break,
                 Ok(Said::No(m)) => return Err(Error::Refused(m)),
                 Ok(Said::NotReady(m)) => m,
                 // The request may have arrived although the answer did not.
                 Err(Error::NoAnswer(m)) if visible => {
-                    step(format!("{}: no answer, looking at the state", a.label()));
+                    step(Step::Note(format!("{}: no answer, looking at the state", a.label())));
                     if self.wait_for(&goal, &Patience { confirm: p.gap, ..*p }, go_on)? == goal {
                         return Ok(format!("{}: done, confirmed", a.label()));
                     }
@@ -421,7 +452,7 @@ impl Link<'_> {
             if try_nr >= p.tries || !go_on() {
                 return Err(Error::Refused(format!("{why} ({try_nr} tries)")));
             }
-            step(format!("AMT did not accept it ({why}), trying again (try {} of {})", try_nr + 1, p.tries));
+            step(Step::Note(format!("AMT did not accept it ({why}), trying again (try {} of {})", try_nr + 1, p.tries)));
             // In short pieces, so that quitting does not have to wait for it.
             let until = Instant::now() + p.gap;
             while Instant::now() < until && go_on() {
@@ -432,7 +463,7 @@ impl Link<'_> {
             }
             try_nr += 1;
         }
-        step(format!("{}: accepted, looking at the state", a.label()));
+        step(Step::Accepted(format!("{}: accepted, looking at the state", a.label())));
         thread::sleep(p.look);
         match self.wait_for(&goal, p, go_on) {
             Ok(s) if s == goal && visible => Ok(format!("{}: done, confirmed", a.label())),

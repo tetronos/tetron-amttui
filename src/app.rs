@@ -6,11 +6,13 @@
 //! a `Msg`.
 
 use crate::canvas::{Kind, Rect};
+use crate::keys;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use tetron_amttui::amt::{BootDevice, Capabilities, Event, Features, Power, PowerAction, Target, Tools};
+use tetron_amttui::console::{self, Console};
 use tetron_amttui::discover::{self, Fingerprint, Found};
 use tetron_amttui::inventory::{self, Inventory};
 use tetron_amttui::machine::{self, Command, Handle, News, Settings, State};
@@ -20,16 +22,18 @@ use tetron_amttui::{audit, hosts};
 pub enum Screen {
     Machines,
     Info,
+    Console,
     Events,
 }
 
-pub const NAV: [Screen; 3] = [Screen::Machines, Screen::Info, Screen::Events];
+pub const NAV: [Screen; 4] = [Screen::Machines, Screen::Info, Screen::Console, Screen::Events];
 
 impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::Machines => "Machines",
             Screen::Info => "Info",
+            Screen::Console => "Console",
             Screen::Events => "Events",
         }
     }
@@ -61,6 +65,8 @@ pub struct Machine {
     pub inventory: Option<Inventory>,
     pub events: Option<Vec<Event>>,
     pub missing: Vec<(&'static str, String)>,
+    /// The text console, while the user has it open.
+    pub console: Option<Console>,
     /// Result of the last power change.
     pub last: Option<(Result<String, String>, Instant)>,
 }
@@ -80,6 +86,7 @@ impl Machine {
             inventory: None,
             events: None,
             missing: vec![],
+            console: None,
             last: None,
         }
     }
@@ -93,7 +100,12 @@ impl Machine {
     /// Can this be requested now? Machines that do not say what they support
     /// are believed to support it. They can still refuse.
     pub fn offers(&self, a: PowerAction) -> bool {
-        self.capabilities.as_ref().is_none_or(|c| c.power.is_empty() || c.power.contains(&a.number()))
+        // While a console is open, AMT takes "off" and "cycle" from its list
+        // and leaves "reset". We close the console before these two, so they
+        // are possible whenever a reset is.
+        let closes = matches!(a, PowerAction::Off | PowerAction::Cycle);
+        let has = |list: &[u8], a: PowerAction| list.contains(&a.number());
+        self.capabilities.as_ref().is_none_or(|c| c.power.is_empty() || has(&c.power, a) || closes && has(&c.power, PowerAction::Reset))
     }
 
     pub fn can_boot(&self, b: BootDevice) -> bool {
@@ -177,6 +189,7 @@ pub enum Hit {
     Tab(usize),
     /// A row in the power menu, the form or the scan list.
     Item(usize),
+    InputOff,
     /// Inside a dialog, but on nothing.
     Nothing,
 }
@@ -189,7 +202,13 @@ pub struct Options {
     /// Idle time after which changes are locked again. `None`: never.
     pub relock: Option<Duration>,
     pub export_dir: Option<PathBuf>,
+    pub console: console::Settings,
+    /// The command key of the console, as the byte of Ctrl with a letter.
+    pub prefix: u8,
 }
+
+/// Ctrl-]
+pub const DEFAULT_PREFIX: u8 = 0x1d;
 
 pub struct App {
     pub machines: Vec<Machine>,
@@ -209,16 +228,23 @@ pub struct App {
     pub filter: String,
     pub filtering: bool,
     pub status: (String, Kind),
+    /// Keys go to the machine, while the Console screen is open.
+    pub input: bool,
+    /// The command key was pressed: the next key is for us.
+    pub command: bool,
+    /// The console fills the whole terminal.
+    pub zoom: bool,
     pub unlocked: bool,
     touched: Instant,
     pub quit: bool,
     /// Regions that can be clicked. Set by `ui`, the last match counts.
     pub hits: Vec<(Rect, Hit)>,
-    options: Options,
+    pub options: Options,
     tx: Sender<Msg>,
     runs: u64,
     /// Workers that were told to end.
     closing: Vec<Handle>,
+    closing_consoles: Vec<Console>,
 }
 
 impl App {
@@ -237,6 +263,9 @@ impl App {
             filter: String::new(),
             filtering: false,
             status: (String::new(), Kind::Normal),
+            input: false,
+            command: false,
+            zoom: false,
             unlocked: false,
             touched: Instant::now(),
             quit: false,
@@ -245,6 +274,7 @@ impl App {
             tx,
             runs: 0,
             closing: vec![],
+            closing_consoles: vec![],
         }
     }
 
@@ -262,6 +292,7 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         if self.unlocked && self.options.relock.is_some_and(|r| now.duration_since(self.touched) >= r) {
             self.unlocked = false;
+            self.input = false;
             // A question that was left open must not be answered later.
             if matches!(self.mode, Mode::Ask { then: Do::Power(..), .. } | Mode::Power { .. }) {
                 self.mode = Mode::Normal;
@@ -269,19 +300,23 @@ impl App {
             self.say(Kind::Normal, "locked again after idle time");
         }
         self.closing.retain(|h| !h.finished());
+        self.closing_consoles.retain(|c| !c.finished());
     }
 
     /// Tell all workers to end. The main loop waits for `workers_left`.
     pub fn stop_all(&mut self) {
         for m in &mut self.machines {
             self.closing.extend(m.handle.take());
+            self.closing_consoles.extend(m.console.take());
         }
+        self.closing_consoles.iter().for_each(Console::stop);
         self.closing.iter().for_each(Handle::stop);
     }
 
     pub fn workers_left(&mut self) -> usize {
         self.closing.retain(|h| !h.finished());
-        self.closing.len()
+        self.closing_consoles.retain(|c| !c.finished());
+        self.closing.len() + self.closing_consoles.len()
     }
 
     // ----- messages -----------------------------------------------------------
@@ -306,7 +341,19 @@ impl App {
         let Some(i) = self.machines.iter().position(|m| m.run == run && m.handle.is_some()) else { return };
         let m = &mut self.machines[i];
         match news {
-            News::State(s) => m.state = Some(s),
+            News::State(s) => {
+                // A login that is refused now would be refused there too, again
+                // and again.
+                if matches!(s, State::Stopped(_))
+                    && let Some(c) = m.console.take()
+                {
+                    c.stop();
+                    self.closing_consoles.push(c);
+                }
+                m.state = Some(s);
+            }
+            // Open the console again at once: the first text comes soon.
+            News::Accepted => m.console.iter().for_each(|c| c.pause(false)),
             News::Address(a) => m.address = Some(a),
             News::Power(p) => {
                 // What can be requested belongs to the state before. It is read
@@ -335,6 +382,7 @@ impl App {
                 };
                 let text = format!("{}: {text}", m.target.name);
                 m.last = Some((r, Instant::now()));
+                m.console.iter().for_each(|c| c.pause(false));
                 self.say(kind, text);
             }
         }
@@ -343,6 +391,7 @@ impl App {
     // ----- machines -----------------------------------------------------------
 
     fn start(&mut self, i: usize) {
+        self.close_console(i);
         self.runs += 1;
         let (run, tx) = (self.runs, self.tx.clone());
         let m = &mut self.machines[i];
@@ -353,6 +402,132 @@ impl App {
         *m = Machine { run, state: Some(State::Searching), ..Machine::new(m.target.clone()) };
         let news = move |n| drop(tx.send(Msg::News(run, n)));
         m.handle = Some(machine::start(m.target.clone(), self.options.tools.clone(), self.options.settings.clone(), news));
+    }
+
+    // ----- console ------------------------------------------------------------
+
+    fn close_console(&mut self, i: usize) {
+        self.input = false;
+        if let Some(c) = self.machines[i].console.take() {
+            c.stop();
+            self.closing_consoles.push(c);
+            self.record(&self.machines[i].target.name, "console closed");
+        }
+    }
+
+    /// Open the console of the chosen machine.
+    fn open_console(&mut self) {
+        let Some(i) = self.current else { return };
+        let m = &self.machines[i];
+        // The worker found the machine and logged in. Only then it is sure that
+        // the password is right, and the console can not cause failed logins.
+        if m.address.is_none() || matches!(m.state, Some(State::Stopped(_))) {
+            return self.say(Kind::Warn, "the machine was not reached yet, try again when its state is shown");
+        }
+        if m.console.is_none() {
+            self.record(&m.target.name, "console opened");
+            let o = &self.options;
+            let c = Console::open(m.target.clone(), o.tools.clone(), o.settings.limits, o.console);
+            self.machines[i].console = Some(c);
+        }
+    }
+
+    pub fn console(&self) -> Option<&Console> {
+        self.machine()?.console.as_ref()
+    }
+
+    fn check_sent(&mut self, all: bool) {
+        if !all {
+            self.say(Kind::Warn, "not sent: meshcmd can only send plain ASCII characters");
+        }
+    }
+
+    fn scroll_console(&self, by: isize) {
+        if let Some(c) = self.console() {
+            c.scroll(by);
+        }
+    }
+
+    /// Do keys go to the machine now?
+    pub fn typing(&self) -> bool {
+        self.input && self.screen == Screen::Console && !self.nav && matches!(self.mode, Mode::Normal) && self.console().is_some()
+    }
+
+    /// The command key, for example `Ctrl-]`.
+    pub fn prefix_name(&self) -> String {
+        format!("Ctrl-{}", ((self.options.prefix | 0x40) as char).to_ascii_lowercase())
+    }
+
+    fn turn_input_on(&mut self) {
+        if !self.unlocked {
+            return self.say(Kind::Warn, "locked: press u to unlock changes, then Enter to type");
+        }
+        self.input = true;
+        self.say(Kind::Warn, format!("keys go to the machine. {} then . ends that", self.prefix_name()));
+        self.scroll_console(isize::MIN / 2);
+    }
+
+    /// Keys while typing. Everything goes to the machine, except the command
+    /// key and the one key after it.
+    fn key_typing(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let is_prefix = mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char(c) if keys::ctrl_byte(c) == Some(self.options.prefix));
+        if is_prefix && !self.command {
+            self.command = true;
+            return;
+        }
+        if std::mem::take(&mut self.command) && !is_prefix {
+            match code {
+                KeyCode::Char('.') | KeyCode::Esc => {
+                    self.input = false;
+                    self.say(Kind::Normal, "input off");
+                }
+                KeyCode::Char('[') => {
+                    self.input = false;
+                    self.say(Kind::Normal, "input off, scroll with the arrow keys. Enter types again");
+                }
+                KeyCode::Char('z') => self.zoom = !self.zoom,
+                KeyCode::Char('p') => self.open_power(),
+                KeyCode::Char('?') => self.mode = Mode::Help,
+                KeyCode::Tab => self.nav = true,
+                _ => self.say(Kind::Warn, format!("after {}: . input off, z zoom, p power, [ scroll, ? help, Tab screens", self.prefix_name())),
+            }
+            return;
+        }
+        if let Some(c) = self.console() {
+            let cursor = c.screen().screen().application_cursor();
+            if let Some(bytes) = keys::encode_key(code, mods, cursor) {
+                c.scroll(isize::MIN / 2);
+                let sent = c.send(bytes);
+                self.check_sent(sent);
+            }
+        }
+    }
+
+    /// Keys on the Console screen that are not for the machine. `false` leaves
+    /// a key to the other screens.
+    fn key_console(&mut self, code: KeyCode) -> bool {
+        let page = self.rows.saturating_sub(1).max(1) as isize;
+        match (code, self.console()) {
+            (KeyCode::Enter | KeyCode::Char('o'), None) => self.open_console(),
+            (KeyCode::Enter, Some(_)) => self.turn_input_on(),
+            (KeyCode::Char('x'), Some(_)) => {
+                let i = self.current.expect("there is a console");
+                self.close_console(i);
+                self.zoom = false;
+                self.say(Kind::Normal, "console closed");
+            }
+            (KeyCode::Char('z'), _) => self.zoom = !self.zoom,
+            (KeyCode::Up, _) => self.scroll_console(1),
+            (KeyCode::Down, _) => self.scroll_console(-1),
+            (KeyCode::PageUp, _) => self.scroll_console(page),
+            (KeyCode::PageDown, _) => self.scroll_console(-page),
+            (KeyCode::Home, _) => self.scroll_console(isize::MAX / 2),
+            (KeyCode::End, _) => self.scroll_console(isize::MIN / 2),
+            (KeyCode::Esc, Some(c)) if c.scrolled() > 0 => self.scroll_console(isize::MIN / 2),
+            (KeyCode::Esc, _) if self.zoom => self.zoom = false,
+            _ => return false,
+        }
+        true
     }
 
     /// Choose a machine and show its information.
@@ -381,6 +556,8 @@ impl App {
         }
         self.screen = s;
         self.nav = false;
+        self.input = false;
+        self.zoom = false;
         self.scroll = 0;
         self.at = if s == Screen::Machines { self.current.unwrap_or(0) } else { 0 };
         self.filter.clear();
@@ -551,6 +728,7 @@ impl App {
         }
         self.record(name, "removed from the list");
         let Some(i) = self.machines.iter().position(|m| m.target.name == name) else { return };
+        self.close_console(i);
         if let Some(h) = self.machines.remove(i).handle {
             h.stop();
             self.closing.push(h);
@@ -646,6 +824,9 @@ impl App {
         if boot == BootDevice::BiosSetup {
             text.push(("BIOS setup may be graphical. Then it needs a screen at the machine.".into(), Kind::Normal));
         }
+        if boot == BootDevice::OnConsole && m.console.is_none() {
+            text.push(("The console is not open, so you will not see the menu.".into(), Kind::Warn));
+        }
         self.mode = Mode::Ask { title: format!("CONFIRM: {name}"), text, yes: "[ Run (y) ]", then: Do::Power(action, boot) };
     }
 
@@ -655,6 +836,11 @@ impl App {
             Do::Power(action, boot) => {
                 let Some(i) = self.current else { return };
                 self.say(Kind::Normal, format!("{}: {} ...", self.machines[i].target.name, action.label()));
+                // AMT can refuse these while a console is open. A reset is
+                // fine, and there the console should miss nothing.
+                if matches!(action, PowerAction::Off | PowerAction::Cycle) {
+                    self.machines[i].console.iter().for_each(|c| c.pause(true));
+                }
                 self.send(i, Command::Power { action, boot, asked: Instant::now() });
             }
             Do::Save(draft) => self.save(draft),
@@ -675,7 +861,7 @@ impl App {
     fn length(&self) -> usize {
         match self.screen {
             Screen::Machines => self.machines.len(),
-            Screen::Info => 0,
+            Screen::Info | Screen::Console => 0,
             Screen::Events => self.events().len(),
         }
     }
@@ -693,6 +879,10 @@ impl App {
 
     pub fn key(&mut self, code: KeyCode, mods: KeyModifiers) {
         self.touched = Instant::now();
+        // First of all, because Ctrl-C is for the machine then.
+        if self.typing() {
+            return self.key_typing(code, mods);
+        }
         if mods.contains(KeyModifiers::CONTROL) {
             if code == KeyCode::Char('c') {
                 self.quit = true;
@@ -783,6 +973,7 @@ impl App {
 
     fn toggle_lock(&mut self) {
         self.unlocked = !self.unlocked;
+        self.input &= self.unlocked;
         let (kind, text) = if self.unlocked { (Kind::Warn, "UNLOCKED: power changes are possible") } else { (Kind::Normal, "locked") };
         self.say(kind, text);
     }
@@ -797,6 +988,9 @@ impl App {
                 _ => {}
             }
         }
+        if self.screen == Screen::Console && self.key_console(code) {
+            return;
+        }
         let page = self.rows.saturating_sub(1).max(1) as isize;
         match code {
             KeyCode::Char('q') => self.quit = true,
@@ -808,6 +1002,10 @@ impl App {
             KeyCode::Char('m') => self.open(Screen::Machines),
             KeyCode::Char('i') => self.open(Screen::Info),
             KeyCode::Char('v') => self.open(Screen::Events),
+            KeyCode::Char('o') => {
+                self.open(Screen::Console);
+                self.open_console();
+            }
             KeyCode::Char(c @ '1'..='9') => self.connect(c as usize - '1' as usize),
             KeyCode::Char('r') => match self.meant() {
                 Some(i) if self.machines[i].handle.is_some() => {
@@ -858,6 +1056,12 @@ impl App {
     /// it could start anything.
     pub fn paste(&mut self, text: &str) {
         self.touched = Instant::now();
+        if self.typing() {
+            // As if it was typed: Enter is a carriage return.
+            let bytes = text.replace("\r\n", "\r").replace('\n', "\r").into_bytes();
+            let sent = self.console().is_none_or(|c| c.send(bytes));
+            return self.check_sent(sent);
+        }
         let clean = text.lines().next().unwrap_or_default().trim().to_string();
         match &mut self.mode {
             Mode::Form(f) => f.text[f.at].0.push_str(&clean),
@@ -869,6 +1073,19 @@ impl App {
 
     /// `true` if something may have changed on the screen.
     pub fn mouse(&mut self, m: MouseEvent) -> bool {
+        // The wheel scrolls the console, also while typing. It never becomes
+        // a key for the machine.
+        if self.screen == Screen::Console && matches!(self.mode, Mode::Normal) {
+            let by = match m.kind {
+                MouseEventKind::ScrollUp => 3,
+                MouseEventKind::ScrollDown => -3,
+                _ => 0,
+            };
+            if by != 0 {
+                self.scroll_console(by);
+                return true;
+            }
+        }
         let code = match m.kind {
             MouseEventKind::ScrollUp => KeyCode::Up,
             MouseEventKind::ScrollDown => KeyCode::Down,
@@ -883,7 +1100,13 @@ impl App {
         self.touched = Instant::now();
         let Some((_, hit)) = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).copied() else { return false };
         match hit {
-            Hit::Key(k) => self.key(k, KeyModifiers::NONE),
+            Hit::Key(k) => {
+                // A button is never a key for the machine.
+                let typing = std::mem::take(&mut self.input);
+                self.key(k, KeyModifiers::NONE);
+                self.input |= typing && self.screen == Screen::Console && self.unlocked;
+            }
+            Hit::InputOff => self.input = false,
             Hit::Nav(i) => self.open(NAV[i]),
             Hit::Tab(i) => self.connect(i),
             Hit::Row(i) => {
@@ -910,7 +1133,11 @@ impl App {
     /// Save the open screen as text.
     fn export(&mut self) {
         let name = if self.screen == Screen::Machines { "machines" } else { self.machine().map_or("", |m| &m.target.name) };
-        let lines: Vec<String> = crate::ui::content(self, 200).into_iter().map(|l| l.into_iter().map(|(t, _)| t).collect()).collect();
+        let lines: Vec<String> = match self.console() {
+            // The whole text that was kept, not only what is visible.
+            Some(c) if self.screen == Screen::Console => c.text(),
+            _ => crate::ui::content(self, 200).into_iter().map(|l| l.into_iter().map(|(t, _)| t).collect()).collect(),
+        };
         let r = match &self.options.export_dir {
             Some(d) => crate::export::write(d, name, self.screen.title(), &lines).map_err(|e| e.to_string()),
             None => Err("no HOME, use --export-dir".into()),

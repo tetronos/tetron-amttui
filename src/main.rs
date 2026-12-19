@@ -3,18 +3,20 @@
 mod app;
 mod canvas;
 mod export;
+mod keys;
 mod ui;
 
 use app::{App, Options};
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::{cursor, execute, queue, terminal};
 use std::io::{self, Write};
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tetron_amttui::amt::{Target, Tools};
 use tetron_amttui::machine::Settings;
-use tetron_amttui::{audit, hosts, meshcmd, proc};
+use tetron_amttui::{audit, console, hosts, meshcmd, proc};
 
 const USAGE: &str = "tetron-amttui: terminal UI for Intel AMT (vPro) machines, using meshcmd
 
@@ -27,6 +29,9 @@ It starts on the list of machines and contacts nothing until one is chosen.
   --refresh SECONDS   read the power state of connected machines this often,
                       5 to 3600 (default 15, 0 only on request)
   --relock MINUTES    lock changes after this idle time (default 15, 0 never)
+  --console-size CxR  size of the console (default 100x31)
+  --scrollback N      console lines that are kept (default 50000, max 200000)
+  --prefix CHAR       the command key of the console is Ctrl-CHAR (default ])
   --export-dir DIR    where exported screens go
                       (default ~/.local/state/tetron-amttui/exports)
   --meshcmd FILE      the meshcmd program (default: /usr/lib/tetron-amttui,
@@ -44,6 +49,7 @@ fn parse_args() -> Result<(Vec<Target>, Options), String> {
     let mut relock = 15;
     let mut export_dir = audit::state_dir().map(|d| d.join("exports"));
     let mut given = false;
+    let (mut console, mut prefix) = (console::Settings::default(), app::DEFAULT_PREFIX);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -60,6 +66,9 @@ fn parse_args() -> Result<(Vec<Target>, Options), String> {
             "--meshcmd" => tool = Some(PathBuf::from(value()?)),
             "--curl" => curl = value()?,
             "--export-dir" => export_dir = Some(PathBuf::from(value()?)),
+            "--console-size" => (console.cols, console.rows) = parse_size(&value()?).ok_or("--console-size needs COLSxROWS, 40x10 to 500x200")?,
+            "--scrollback" => console.scrollback = value()?.parse().ok().filter(|n| *n <= 200_000).ok_or("--scrollback needs a number up to 200000")?,
+            "--prefix" => prefix = parse_prefix(&value()?).ok_or("--prefix needs one of a-z (not h i j m) or \\ ] ^ _")?,
             "--relock" => relock = value()?.parse().ok().filter(|m| *m <= 100_000u64).ok_or("--relock needs a number of minutes")?,
             "--refresh" => {
                 let s = value()?.parse().ok().filter(|s| *s == 0 || (5..=3600).contains(s)).ok_or("--refresh needs 0, or 5 to 3600 seconds")?;
@@ -73,7 +82,25 @@ fn parse_args() -> Result<(Vec<Target>, Options), String> {
     let machines = if given || list.exists() { hosts::load(&list)? } else { vec![] };
     let tools = Tools { meshcmd: meshcmd::locate(tool.as_deref()).map_err(|e| format!("{e}. Use --meshcmd FILE."))?, curl };
     let relock = (relock > 0).then(|| Duration::from_secs(relock * 60));
-    Ok((machines, Options { list, tools, settings, relock, export_dir }))
+    Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix }))
+}
+
+/// `100x31` as columns and rows.
+fn parse_size(s: &str) -> Option<(NonZeroU16, NonZeroU16)> {
+    let (c, r) = s.split_once('x')?;
+    let (c, r): (u16, u16) = (c.parse().ok()?, r.parse().ok()?);
+    if !(40..=500).contains(&c) || !(10..=200).contains(&r) {
+        return None;
+    }
+    Some((NonZeroU16::new(c)?, NonZeroU16::new(r)?))
+}
+
+/// The command key must be a Ctrl combination that terminals can tell apart
+/// from Tab, Enter, Backspace and Esc.
+fn parse_prefix(s: &str) -> Option<u8> {
+    let mut it = s.chars();
+    let (c, None) = (it.next()?, it.next()) else { return None };
+    keys::ctrl_byte(c).filter(|b| !c.is_ascii_digit() && ![0, 8, 9, 10, 13, 27].contains(b))
 }
 
 /// Raw mode, alternate screen and mouse. Dropping it gives the terminal back,
@@ -122,7 +149,9 @@ fn run(machines: Vec<Target>, options: Options) -> io::Result<()> {
     let mut drawn = Instant::now();
     while !app.quit {
         let mut dirty = false;
-        let waiting = event::poll(Duration::from_millis(100))?;
+        // What is typed on a console has to show up quickly.
+        let wait = if app.console().is_some() { 15 } else { 100 };
+        let waiting = event::poll(Duration::from_millis(wait))?;
         // Before the input: a key pressed after the idle limit must find the
         // changes locked.
         let locked = app.unlocked;
@@ -148,6 +177,7 @@ fn run(machines: Vec<Target>, options: Options) -> io::Result<()> {
             app.on_msg(m);
             dirty = true;
         }
+        dirty |= app.console().is_some_and(|c| c.take_dirty());
         // Once a second for the ages.
         if dirty || (ui::has_ages(&app) && drawn.elapsed() >= Duration::from_secs(1)) {
             redraw(&mut app, &mut out)?;

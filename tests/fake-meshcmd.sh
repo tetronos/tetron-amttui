@@ -16,6 +16,10 @@
 #   deaf         do not do it, and end like a broken connection
 #   never        always refuse
 # Every request for a change is added to `requests`.
+#
+# The console (`amtterm`) answers with what is typed, control characters as ^X,
+# until a file `drop` appears beside the script. With a file `busy` it does not
+# open, with `stuck` it never says a word. Opening and closing go to `requests`.
 here=$(dirname "$0")
 case "$*" in *s3cret*) echo "fake: password in the arguments"; exit 9 ;; esac
 env | grep -q s3cret && { echo "fake: password in the environment"; exit 9; }
@@ -31,6 +35,23 @@ silent) exit 1 ;;
 hang) trap '' TERM; echo "Connecting..."; sleep 60 ;;
 esac
 shift 2
+if [ "$(field action)" = amtterm ]; then
+  echo "Connecting..."
+  [ -f "$here/stuck" ] && { trap '' TERM; sleep 60; }
+  [ -f "$here/busy" ] && { echo "Disconnected"; exit 0; }
+  trap 'echo "console closed" >>"$here/requests"; exit 0' TERM
+  echo "console open" >>"$here/requests"
+  echo "Connected..."; echo "Started Serial-over-LAN..."
+  printf 'testbox login: '
+  exec 3<&0
+  cat -v <&3 &
+  n=0
+  while [ ! -f "$here/drop" ]; do
+    sleep 0.05; n=$((n + 1))
+    [ $n = 10 ] && [ -e "$file" ] && echo "password file still there" >>"$here/requests"
+  done
+  kill $!; rm "$here/drop"; echo "console dropped" >>"$here/requests"; echo "Disconnected"; exit 0
+fi
 if [ "$(field action)" = amtpower ] && [ -f "$here/state" ]; then
   [ $# = 0 ] && { case $(cat "$here/state") in on) echo "Current power state: Power on" ;; *) echo "Current power state: Soft off" ;; esac; exit 0; }
   echo "$*" >>"$here/requests"

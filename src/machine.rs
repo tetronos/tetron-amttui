@@ -8,7 +8,7 @@
 //! Only one question is open at a time for each machine. AMT is a small
 //! computer and gets unreliable with more.
 
-use crate::amt::{self, BootDevice, Capabilities, Error, Event, Features, Link, Patience, Power, PowerAction, Target, Tools};
+use crate::amt::{self, BootDevice, Capabilities, Error, Event, Features, Link, Patience, Power, PowerAction, Step, Target, Tools};
 use crate::audit;
 use crate::discover::Limits;
 use crate::inventory::Inventory;
@@ -122,6 +122,8 @@ pub enum News {
     Events(Vec<Event>),
     /// A part that could not be read. The rest is still good.
     Missing(&'static str, String),
+    /// AMT took a power change. The machine is about to start or stop.
+    Accepted,
     /// The end of a power change.
     Result(Result<String, String>),
 }
@@ -323,7 +325,13 @@ impl Worker<'_> {
         if let Err(e) = record(&format!("run {what}")) {
             return self.refuse(a, &format!("nothing was sent, {e}"));
         }
-        let step = |s: String| self.happened(Happened::Step(s));
+        let step = |s: Step| match s {
+            Step::Note(t) => self.happened(Happened::Step(t)),
+            Step::Accepted(t) => {
+                self.happened(Happened::Step(t));
+                (self.news)(News::Accepted);
+            }
+        };
         let mut result = link.set_power(a, boot, &self.settings.patience, &step, &|| !self.stopped()).map_err(|e| e.to_string());
         if let Err(m) = &mut result
             && boot != BootDevice::Normal

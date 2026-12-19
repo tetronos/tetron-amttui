@@ -5,12 +5,14 @@
 //! own, so nothing in this program waits for another program without a limit.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -102,6 +104,49 @@ pub fn run(cmd: &mut Command, input: &[u8], limit: Duration) -> Result<Output, F
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let _ = child.wait();
     Err(Failed::TimeLimit(limit))
+}
+
+/// Start a program in a new pseudo-terminal of this size. Gives the process and
+/// our side of the terminal, which does not block.
+pub fn spawn_in_pty(cmd: &mut Command, cols: u16, rows: u16) -> std::io::Result<(Child, File)> {
+    let fail = || Err(std::io::Error::last_os_error());
+    let (mut ours, mut theirs) = (-1, -1);
+    let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: plain data, filled by tcgetattr and cfmakeraw below.
+    let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: writes two descriptors into the given integers and reads `size`.
+    if unsafe { libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), &size) } != 0 {
+        return fail();
+    }
+    // SAFETY: both are open and owned by nothing else.
+    let (ours, theirs) = unsafe { (File::from_raw_fd(ours), File::from_raw_fd(theirs)) };
+    // SAFETY: all calls work on descriptors we own.
+    unsafe {
+        // Raw from the start: otherwise Ctrl-C would end the program here
+        // instead of going to the machine, and Enter would be changed.
+        if libc::tcgetattr(theirs.as_raw_fd(), &mut raw) != 0 {
+            return fail();
+        }
+        libc::cfmakeraw(&mut raw);
+        if libc::tcsetattr(theirs.as_raw_fd(), libc::TCSANOW, &raw) != 0
+            // Other programs that are started must not inherit these.
+            || libc::fcntl(ours.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != 0
+            || libc::fcntl(theirs.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != 0
+            || libc::fcntl(ours.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) != 0
+        {
+            return fail();
+        }
+    }
+    cmd.env("TERM", "vt100").stdin(theirs.try_clone()?).stdout(theirs.try_clone()?).stderr(theirs);
+    // SAFETY: both calls are allowed between fork and exec. They make this the
+    // controlling terminal, so the program gets SIGHUP if we die.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let child = cmd.spawn()?;
+    // `cmd` still holds their side. It must close, or the end is never seen.
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Ok((child, ours))
 }
 
 /// A new folder only this user can open, deleted with its content on drop.

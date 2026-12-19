@@ -8,10 +8,11 @@
 //!   below 97              one pane; navigation opens on top of it
 
 use crate::app::{App, F_PASSWORD, FIELDS, Hit, Machine, Mode, NAV, Screen};
-use crate::canvas::{Canvas, Kind, Rect};
+use crate::canvas::{Canvas, Kind, Rect, TermStyle};
 use crossterm::event::KeyCode;
 use std::time::Duration;
 use tetron_amttui::amt::{BootDevice, Error, Power, PowerAction};
+use tetron_amttui::console;
 use tetron_amttui::machine::State;
 
 const WIDE: usize = 120;
@@ -115,6 +116,7 @@ pub fn content(app: &App, width: usize) -> Vec<Line> {
     match app.screen {
         Screen::Machines => machines(app),
         Screen::Info => app.machine().map(|m| info(m, width)).unwrap_or_default(),
+        Screen::Console => vec![],
         Screen::Events => events(app),
     }
 }
@@ -264,6 +266,10 @@ fn details(m: &Machine, width: usize) -> Vec<Line> {
     } else {
         put("TLS", "NO TLS", Kind::Bad);
     }
+    if let Some(console::State::Open { address, .. }) = m.console.as_ref().map(|c| c.state()) {
+        put("console", &format!("open at {address}"), Kind::Good);
+        put("note", "the network link of the machine can be slow while the console is open", Kind::Dim);
+    }
     if let Some(f) = &m.features {
         for (n, x) in [("SOL", f.sol), ("IDE-R", f.ider), ("KVM", f.kvm)] {
             put(n, yes(x), Kind::Normal);
@@ -318,11 +324,17 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
         c.text(0, 0, w, &format!("terminal too small ({MIN_W}x{MIN_H})"), Kind::Warn);
         return c;
     }
+    if app.zoom && app.screen == Screen::Console {
+        draw_zoom(app, &mut c);
+        draw_mode(app, &mut c);
+        return c;
+    }
     top_bar(app, &mut c);
 
     // Panes next to each other share one column of their border.
     let (top, height) = (1, h - 3);
-    let show_details = if w >= WIDE { !app.details } else { app.details };
+    // The console needs the room more than the details do.
+    let show_details = if w >= WIDE && app.screen != Screen::Console { !app.details } else { app.details };
     let (mut left, mut right) = (0, w);
     if w >= MEDIUM {
         left = NAV_W + 1;
@@ -396,6 +408,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     let title = match app.screen {
         Screen::Machines => format!("MACHINES ({})", app.machines.len()),
         Screen::Info => format!("INFO: {name}"),
+        Screen::Console => format!("CONSOLE: {name}  {}", console_word(app).0),
         Screen::Events => {
             let f = match (app.filtering, app.filter.as_str()) {
                 (true, f) => format!("  /{f}_"),
@@ -407,7 +420,11 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     };
     pane(c, r, &title, !app.nav);
     let a = inner(r);
+    if app.screen == Screen::Console {
+        return draw_console(app, c, a);
+    }
     let list: &[(&str, Hit, Kind)] = match app.screen {
+        Screen::Console => &[],
         Screen::Machines if app.machines.is_empty() => &[("[ Add ]", key('a'), Kind::Head), ("[ Scan network ]", key('s'), Kind::Head)],
         Screen::Machines => &[
             ("[ Connect ]", Hit::Key(KeyCode::Enter), Kind::Sel),
@@ -417,7 +434,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
             ("[ Certificate ]", key('c'), Kind::Head),
             ("[ Scan network ]", key('s'), Kind::Head),
         ],
-        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ All events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head)],
+        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Open console ]", key('o'), Kind::Head), ("[ All events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head)],
         Screen::Events => &[("[ Filter ]", key('/'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)],
     };
     // The last row is for the buttons, the one above it stays empty.
@@ -433,7 +450,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     app.rows = rows;
     let body = &lines[head..];
     let cursor = match app.screen {
-        Screen::Info => None,
+        Screen::Info | Screen::Console => None,
         Screen::Machines => (!app.machines.is_empty()).then_some(app.at),
         Screen::Events => (!app.events().is_empty()).then_some(app.at),
     };
@@ -479,6 +496,92 @@ fn draw_details(app: &mut App, c: &mut Canvas, r: Rect) {
     }
 }
 
+// ----- console ----------------------------------------------------------------
+
+/// The state of the console in a few words.
+fn console_word(app: &App) -> (String, Kind) {
+    let Some(c) = app.console() else { return ("not open".into(), Kind::Dim) };
+    let back = c.scrolled();
+    match c.state() {
+        _ if back > 0 => (format!("SCROLLED {back} lines back"), Kind::Warn),
+        console::State::Open { since, .. } => (format!("open {}, input {}", short(since.elapsed()), if app.input { "ON" } else { "off" }), Kind::Good),
+        console::State::Opening { tries } => (format!("opening, try {tries}"), Kind::Warn),
+        console::State::Waiting { tries, .. } => (format!("not open, {tries} tries"), Kind::Warn),
+        console::State::Paused => ("closed for the power change".into(), Kind::Warn),
+        console::State::Failed(_) => ("FAILED".into(), Kind::Bad),
+    }
+}
+
+/// A line that helps when there is no text.
+fn console_hint(app: &App) -> Option<(String, Kind)> {
+    let c = app.console()?;
+    match c.state() {
+        console::State::Waiting { why, .. } => Some((format!("{why}. Trying again."), Kind::Warn)),
+        console::State::Failed(why) => Some((why, Kind::Bad)),
+        console::State::Open { since, .. } if !c.heard() && since.elapsed() > Duration::from_secs(5) => {
+            Some(("No text yet. Type Enter, or let the system use its serial port, for example console=ttyS4,115200n8".into(), Kind::Dim))
+        }
+        _ => None,
+    }
+}
+
+/// Copy the cells of the console into `a`. If it is smaller, the part around
+/// the cursor is shown.
+fn console_cells(app: &mut App, c: &mut Canvas, a: Rect) {
+    app.rows = a.h.max(1);
+    let typing = app.typing();
+    let Some(con) = app.console() else { return };
+    let parser = con.screen();
+    let s = parser.screen();
+    let (rows, cols) = (usize::from(s.size().0.get()), usize::from(s.size().1.get()));
+    let (y0, x0) = (usize::from(s.cursor_position().0), usize::from(s.cursor_position().1));
+    // Scrolled back, the top is shown, so that the oldest line can be reached.
+    let top = if s.scrollback() > 0 { 0 } else { (y0 + 1).saturating_sub(a.h).min(rows.saturating_sub(a.h)) };
+    let left = (x0 + 1).saturating_sub(a.w).min(cols.saturating_sub(a.w));
+    for y in 0..a.h.min(rows) {
+        for x in 0..a.w.min(cols) {
+            let Some(cell) = s.cell((top + y) as u16, (left + x) as u16) else { continue };
+            let ch = if cell.is_wide_continuation() { ' ' } else { cell.contents().chars().next().unwrap_or(' ') };
+            let mut style = TermStyle::of(cell);
+            // The cursor only where typing goes.
+            if typing && s.scrollback() == 0 && !s.hide_cursor() && (top + y, left + x) == (y0, x0) {
+                style.inverse = !style.inverse;
+            }
+            c.term_cell(a.x + x, a.y + y, ch, Kind::Term(style));
+        }
+    }
+}
+
+/// The console in its pane, with a line for hints and the buttons below.
+fn draw_console(app: &mut App, c: &mut Canvas, a: Rect) {
+    let y = a.y + a.h - 1;
+    if app.console().is_none() {
+        for (i, l) in ["The console is not open.", "", "It shows the text that the machine sends to its serial port: boot menu,", "kernel messages and login, if the system is set up for it.", "AMT allows one console at a time."].iter().enumerate().take(a.h - 2) {
+            c.text(a.x + 1, a.y + i, a.w.saturating_sub(2), l, Kind::Normal);
+        }
+        return buttons(app, c, a.x + 1, y, a.x + a.w, &[("[ Open console ]", key('o'), Kind::Sel), ("[ Power ]", key('p'), Kind::Head)]);
+    }
+    console_cells(app, c, Rect::new(a.x, a.y, a.w, a.h - 2));
+    if let Some((t, k)) = console_hint(app) {
+        c.text(a.x + 1, y - 1, a.w.saturating_sub(2), &t, k);
+    }
+    let input = if app.input { ("[ Input off ]", Hit::InputOff, Kind::Sel) } else { ("[ Input on ]", ENTER, Kind::Head) };
+    buttons(app, c, a.x + 1, y, a.x + a.w, &[input, ("[ Zoom ]", key('z'), Kind::Head), ("[ Close console ]", key('x'), Kind::Head), ("[ Power ]", key('p'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)]);
+}
+
+/// The console on the whole terminal, with one line for us.
+fn draw_zoom(app: &mut App, c: &mut Canvas) {
+    let y = c.h - 1;
+    console_cells(app, c, Rect::new(0, 0, c.w, y));
+    buttons(app, c, 0, y, c.w, &[("[unzoom]", key('z'), Kind::Head), ("[power]", key('p'), Kind::Head)]);
+    let name = app.machine().map(|m| m.target.name.clone()).unwrap_or_default();
+    let (word, kind) = console_hint(app).unwrap_or_else(|| console_word(app));
+    let keys = if app.typing() { format!("{} then . input off, z unzoom", app.prefix_name()) } else { "Enter types, z unzooms, arrows scroll".into() };
+    // A running power change is more important than the keys.
+    let keys = app.machine().and_then(|m| if let Some(State::Busy(s)) = &m.state { Some(s.clone()) } else { None }).unwrap_or(keys);
+    c.text(17, y, c.w.saturating_sub(17), &format!("{name} | {word} | {keys}"), kind);
+}
+
 /// The status line and the keys.
 fn bottom(app: &mut App, c: &mut Canvas) {
     let y = c.h - 2;
@@ -489,9 +592,12 @@ fn bottom(app: &mut App, c: &mut Canvas) {
     let step = app.machine().and_then(|m| if let Some(State::Busy(s)) = &m.state { Some((format!("{}: {s}", m.target.name), Kind::Warn)) } else { None });
     let (text, kind) = step.unwrap_or_else(|| app.status.clone());
     c.text(x, y, c.w.saturating_sub(x), &format!("| {text}"), kind);
+    let typing = format!("all keys go to the machine, except {}  then: . input off  z zoom  p power  [ scroll  ? help", app.prefix_name());
     let keys = match app.screen {
         Screen::Machines => "Enter connect  a add  E edit  x remove  c certificate  s scan  u unlock  d details  ? help  q quit",
-        Screen::Info => "Tab screens  1-9 machine  p power  u unlock  r read again  v events  e export  ? help  q quit",
+        Screen::Info => "Tab screens  1-9 machine  o console  p power  u unlock  r read again  v events  e export  ? help  q quit",
+        Screen::Console if app.typing() => &typing,
+        Screen::Console => "Enter type  o open  x close  z zoom  Up/PgUp scroll  p power  e export  Esc back  ? help  q quit",
         Screen::Events => "/ filter  r read again  e export  Esc back  1-9 machine  p power  ? help  q quit",
     };
     c.text(1, y + 1, c.w - 1, keys, Kind::Dim);
@@ -523,12 +629,12 @@ fn text_dialog(app: &mut App, c: &mut Canvas, title: &str, text: &[(String, Kind
 const ESC: Hit = Hit::Key(KeyCode::Esc);
 const ENTER: Hit = Hit::Key(KeyCode::Enter);
 
-const HELP: [&str; 19] = [
+const HELP: [&str; 22] = [
     "Nothing is contacted until you connect to a machine.",
     "",
     "Enter    connect to the machine under the cursor",
     "1 to 9   connect to that machine",
-    "m i v    Machines, Info, Events        Tab  choose a screen",
+    "m i o v  Machines, Info, Console, Events   Tab  choose a screen",
     "p        power menu and next start",
     "u        unlock or lock changes",
     "r        read everything again",
@@ -537,6 +643,9 @@ const HELP: [&str; 19] = [
     "s        scan a network for Intel AMT",
     "/        filter the events             e    export as text",
     "d        show or hide the details",
+    "Console: Enter types (after u), x closes, z zooms, arrows scroll.",
+    "         While typing, Ctrl-] is the command key: . ends typing,",
+    "         z zooms, p opens the power menu, twice sends it.",
     "q        quit",
     "",
     "AMT is often away for a short time, mostly after a power change.",
@@ -679,6 +788,8 @@ mod tests {
                 },
                 relock: Some(Duration::from_secs(60)),
                 export_dir: Some(dir.path().join("exports")),
+                console: console::Settings { retry: (ms(50), ms(100)), ..console::Settings::default() },
+                prefix: crate::app::DEFAULT_PREFIX,
             };
             let (tx, rx) = mpsc::channel();
             let machines = if names.is_empty() { vec![] } else { hosts::load(&list).unwrap() };
@@ -756,6 +867,8 @@ mod tests {
         assert!(l.requests().is_empty());
         // Reset, from the network.
         l.press("p$$$$$\n^^\n");
+        assert!(l.shown().contains("starts from: normal, boot menu on console, once") && l.shown().contains("you will not see the menu"), "{}", l.shown());
+        l.press("\x1bp$$$$$$\n^^^\n");
         assert!(l.shown().contains("starts from: network (PXE), once"), "{}", l.shown());
         l.press("y");
         l.wait_for("accepted by AMT");
@@ -773,6 +886,68 @@ mod tests {
         // The other machine was never asked.
         l.press("m");
         assert!(l.shown().contains("lab2 not connected"));
+    }
+
+    #[test]
+    fn typing_on_the_console() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        let (c, typed) = tetron_amttui::console::Console::fake(b"testbox login: ");
+        l.app.machines[0].console = Some(c);
+        l.press("o");
+        assert!(l.shown().contains("testbox login:") && l.shown().contains("input off"), "{}", l.shown());
+        // Locked: no key goes to the machine.
+        l.press("\nab");
+        assert!(l.shown().contains("locked: press u") && typed.try_recv().is_err());
+        l.press("u\nqp");
+        l.app.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        l.app.paste("x\ny");
+        let sent = |t: &Receiver<Vec<u8>>| t.try_iter().flatten().collect::<Vec<u8>>();
+        assert_eq!(sent(&typed), b"qp\x03x\ry");
+        assert!(!l.app.quit && l.shown().contains("input ON"));
+        // These would end the session in meshcmd.
+        l.app.paste("a\u{e9}b\0c");
+        assert!(sent(&typed) == b"abc" && l.shown().contains("only send plain ASCII"));
+        // The command key twice sends it once. The wheel and buttons send nothing.
+        for _ in 0..2 {
+            l.app.key(KeyCode::Char(']'), KeyModifiers::CONTROL);
+        }
+        assert_eq!(sent(&typed), [0x1d]);
+        l.app.mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: 30, row: 5, modifiers: KeyModifiers::NONE });
+        l.click("[ Zoom ]");
+        assert!(l.shown().contains("[unzoom]") && l.app.typing());
+        l.app.key(KeyCode::Char(']'), KeyModifiers::CONTROL);
+        l.press("p");
+        assert!(l.shown().contains("POWER: nuc1"), "{}", l.shown());
+        l.press("\x1b");
+        l.app.tick(Instant::now() + Duration::from_secs(61));
+        l.press("z");
+        assert!(sent(&typed).is_empty() && l.shown().contains("input off"));
+        // Export gives the text, x closes.
+        l.press("ex");
+        let file = std::fs::read_dir(l.dir.path().join("exports")).unwrap().next().unwrap().unwrap().path();
+        assert!(std::fs::read_to_string(file).unwrap().contains("testbox login:"));
+        assert!(l.shown().contains("The console is not open"));
+    }
+
+    #[test]
+    fn off_is_offered_while_the_console_is_open() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        // What a real machine lists with an open console, and when it is off.
+        let m = &mut l.app.machines[0];
+        m.capabilities.as_mut().unwrap().power = vec![10, 11];
+        assert_eq!(PowerAction::ALL.map(|a| m.offers(a)), [false, true, true, true]);
+        m.capabilities.as_mut().unwrap().power = vec![2];
+        assert_eq!(PowerAction::ALL.map(|a| m.offers(a)), [true, false, false, false]);
+        // The console is closed before the power off.
+        l.app.machines[0].capabilities.as_mut().unwrap().power = vec![10, 11];
+        l.app.machines[0].console = Some(tetron_amttui::console::Console::fake(b"").0);
+        l.press("up$\ny");
+        l.wait_for("done, confirmed");
+        assert_eq!(l.requests(), "--poweroff\n");
     }
 
     #[test]

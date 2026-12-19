@@ -1,4 +1,4 @@
-//! Direct read-only questions to AMT in its own language, WS-Management (XML
+//! Direct questions to AMT in its own language, WS-Management (XML
 //! over HTTP), sent with `curl`.
 //!
 //! `meshcmd` covers most of what we need. This is for the rest: whether the
@@ -61,16 +61,24 @@ fn resource(class: &str) -> String {
 }
 
 const TRANSFER_GET: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get";
+const TRANSFER_PUT: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Put";
 const ENUMERATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Enumerate";
 const PULL: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Pull";
 
 fn envelope(action: &str, class: &str, body: &str) -> String {
+    envelope_for(action, class, "", body)
+}
+
+/// `selector` is the `InstanceID` of the entry that is meant, if there are
+/// several of this class.
+fn envelope_for(action: &str, class: &str, selector: &str, body: &str) -> String {
+    let set = if selector.is_empty() { String::new() } else { format!("<w:SelectorSet><w:Selector Name=\"InstanceID\">{}</w:Selector></w:SelectorSet>", escape(selector)) };
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><Envelope xmlns=\"http://www.w3.org/2003/05/soap-envelope\" \
          xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\" \
          xmlns:n=\"http://schemas.xmlsoap.org/ws/2004/09/enumeration\"><Header><a:Action>{action}</a:Action><a:To>/wsman</a:To>\
          <w:ResourceURI>{}</w:ResourceURI><a:MessageID>1</a:MessageID><a:ReplyTo><a:Address>\
-         http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo></Header><Body>{body}</Body></Envelope>",
+         http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>{set}</Header><Body>{body}</Body></Envelope>",
         resource(class)
     )
 }
@@ -154,6 +162,85 @@ impl Client<'_> {
     }
 }
 
+/// A reference to an entry of a class, as a parameter of a method.
+fn reference(class: &str, id: &str) -> String {
+    const A: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
+    const W: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd";
+    format!(
+        "<Address xmlns=\"{A}\">{A}</Address><ReferenceParameters xmlns=\"{A}\"><ResourceURI xmlns=\"{W}\">{}</ResourceURI>\
+         <SelectorSet xmlns=\"{W}\"><Selector Name=\"InstanceID\">{}</Selector></SelectorSet></ReferenceParameters>",
+        resource(class),
+        escape(id)
+    )
+}
+
+/// The entry that holds the settings for the next start.
+const BOOT_CONFIG: &str = "Intel(r) AMT: Boot Configuration 0";
+
+/// Values of `AMT_BootSettingData` that only AMT itself may set.
+const BOOT_READ_ONLY: [&str; 11] = [
+    "BIOSLastStatus",
+    "BootguardStatus",
+    "OptionsCleared",
+    "RPEEnabled",
+    "RSEPassword",
+    "SecureBootControlEnabled",
+    "UEFIHTTPSBootEnabled",
+    "UEFILocalPBABootEnabled",
+    "UefiBootNumberOfParams",
+    "UefiBootParametersArray",
+    "WinREBootEnabled",
+];
+
+/// The settings for the next start with everything off, except that the BIOS
+/// shows its text on the console. Everything off matters: among the others are
+/// "erase the disk" and "flash the BIOS".
+fn boot_settings(now: &[Field]) -> String {
+    let ns = resource("AMT_BootSettingData");
+    let inside: String = now
+        .iter()
+        .filter(|(k, _)| !BOOT_READ_ONLY.contains(&k.as_str()))
+        .map(|(k, v)| {
+            let new = match v.as_str() {
+                _ if k == "UseSOL" => "true".into(),
+                "true" | "false" => "false".into(),
+                v if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => "0".into(),
+                v => escape(v),
+            };
+            format!("<r:{k}>{new}</r:{k}>")
+        })
+        .collect();
+    format!("<r:AMT_BootSettingData xmlns:r=\"{ns}\">{inside}</r:AMT_BootSettingData>")
+}
+
+impl Client<'_> {
+    /// Call a method. AMT answers with a number, 0 means done.
+    fn call(&self, user: &str, pw: &str, class: &str, method: &str, selector: &str, parameters: &str) -> Result<(), Error> {
+        let ns = resource(class);
+        let body = format!("<r:{method}_INPUT xmlns:r=\"{ns}\">{parameters}</r:{method}_INPUT>");
+        let reply = fields(&self.post(user, pw, &envelope_for(&format!("{ns}/{method}"), class, selector, &body))?);
+        match value(&reply, "ReturnValue") {
+            Some("0") => Ok(()),
+            v => Err(Error::Refused(format!("{method} returned {}", v.unwrap_or("nothing")))),
+        }
+    }
+
+    /// Let the BIOS and the boot menu show up on the console at the next start,
+    /// once. `meshcmd` has no option for this. It is sent in the order that
+    /// MeshCommander uses, and changes nothing before the next start.
+    pub fn show_next_start_on_console(&self, user: &str, pw: &str) -> Result<(), Error> {
+        let now = self.get(user, pw, "AMT_BootSettingData")?;
+        if value(&now, "UseSOL").is_none() {
+            return Err(Error::Refused("this AMT has no setting for it".into()));
+        }
+        // A boot device that is still set can not be combined with it.
+        self.call(user, pw, "CIM_BootConfigSetting", "ChangeBootOrder", BOOT_CONFIG, "")?;
+        self.post(user, pw, &envelope(TRANSFER_PUT, "AMT_BootSettingData", &boot_settings(&now)))?;
+        let config = format!("<r:BootConfigSetting>{}</r:BootConfigSetting><r:Role>1</r:Role>", reference("CIM_BootConfigSetting", BOOT_CONFIG));
+        self.call(user, pw, "CIM_BootService", "SetBootConfigRole", "", &config)
+    }
+}
+
 /// Name and value of one XML element without children.
 pub type Field = (String, String);
 
@@ -227,6 +314,17 @@ mod tests {
         assert_eq!(states, ["10", "8", "5", "11"]);
         assert_eq!(value(&f, "PowerState"), Some("2"));
         assert_eq!(fields("<a:x>1 &amp;lt; 2</a:x><b/><c> </c><d>cut"), [("x".into(), "1 &lt; 2".into()), ("c".into(), " ".into())]);
+    }
+
+    #[test]
+    fn only_the_console_is_on_in_the_settings() {
+        let now = fields(include_str!("../tests/fixtures/AMT_BootSettingData.xml"));
+        // Something dangerous that was left on must not stay on.
+        let now: Vec<Field> = now.into_iter().map(|(k, v)| if k == "SecureErase" { (k, "true".into()) } else { (k, v) }).collect();
+        let xml = boot_settings(&now);
+        assert_eq!(xml.matches(">true<").count(), 1, "{xml}");
+        assert!(xml.contains("<r:UseSOL>true</r:UseSOL>") && xml.contains("<r:SecureErase>false<") && xml.contains("<r:InstanceID>Intel(r) AMT:BootSettingData 0<"));
+        assert!(BOOT_READ_ONLY.iter().all(|k| !xml.contains(k)));
     }
 
     #[test]
