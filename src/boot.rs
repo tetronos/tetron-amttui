@@ -4,6 +4,7 @@
 use crate::canvas::safe_char;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tetron_amttui::amt::{Power, Target, Tools};
@@ -23,6 +24,24 @@ pub struct Job {
 /// nothing was read after this time it started from something else.
 const UNUSED: Duration = Duration::from_secs(120);
 
+/// Set by Ctrl-C and by a request to end.
+static END: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    // Nothing else is allowed in here. The loop looks at it.
+    END.store(true, Ordering::Relaxed);
+}
+
+/// Ctrl-C, a closed terminal or `kill` must not just end the program: the image
+/// is detached first, so that AMT does not keep a dead session.
+fn catch_signals() {
+    let f = on_signal as extern "C" fn(libc::c_int);
+    for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores into an atomic.
+        unsafe { libc::signal(s, f as libc::sighandler_t) };
+    }
+}
+
 fn say(text: &str) {
     println!("{} {}", clock(), text.chars().map(safe_char).collect::<String>());
     let _ = io::stdout().flush();
@@ -40,6 +59,7 @@ pub fn run(machines: Vec<Target>, tools: Tools, mut settings: Settings, job: Job
         settings.refresh = Duration::from_secs(15);
     }
     let gone = 4 * settings.refresh.as_secs().max(60);
+    catch_signals();
     let (tx, rx) = mpsc::channel();
     let worker = machine::start(target, tools, settings, move |n| drop(tx.send(n)));
     let result = serve(&rx, &worker, image, &job, Duration::from_secs(gone));
@@ -67,6 +87,11 @@ fn serve(rx: &mpsc::Receiver<News>, worker: &machine::Handle, image: Image, job:
         }
     };
     loop {
+        if END.load(Ordering::Relaxed) {
+            say(if medium.is_some() { "ended on request, detaching the image" } else { "ended on request" });
+            end(&medium);
+            return Ok(());
+        }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(News::State(State::Stopped(e))) if !started => {
                 end(&medium);
