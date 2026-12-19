@@ -505,6 +505,15 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
             ("[ Console ]", key('o'), Kind::Head),
         ],
         Screen::Machines if app.machines.is_empty() => &[("[ Add ]", key('a'), Kind::Head), ("[ Scan network ]", key('s'), Kind::Head)],
+        Screen::Machines if app.connected(app.at) => &[
+            ("[ Info ]", ENTER, Kind::Sel),
+            ("[ Disconnect ]", key('D'), Kind::Head),
+            ("[ Add ]", key('a'), Kind::Head),
+            ("[ Edit ]", key('E'), Kind::Head),
+            ("[ Remove ]", key('x'), Kind::Head),
+            ("[ Certificate ]", key('c'), Kind::Head),
+            ("[ Scan ]", key('s'), Kind::Head),
+        ],
         Screen::Machines => &[
             ("[ Connect ]", Hit::Key(KeyCode::Enter), Kind::Sel),
             ("[ Add ]", key('a'), Kind::Head),
@@ -513,7 +522,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
             ("[ Certificate ]", key('c'), Kind::Head),
             ("[ Scan network ]", key('s'), Kind::Head),
         ],
-        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Open console ]", key('o'), Kind::Head), ("[ Boot an ISO ]", key('b'), Kind::Head), ("[ All events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head)],
+        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Console ]", key('o'), Kind::Head), ("[ Boot ISO ]", key('b'), Kind::Head), ("[ Events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Disconnect ]", key('D'), Kind::Head)],
         Screen::Events => &[("[ Filter ]", key('/'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)],
     };
     // The last row is for the buttons, the one above it stays empty.
@@ -673,14 +682,44 @@ fn bottom(app: &mut App, c: &mut Canvas) {
     c.text(x, y, c.w.saturating_sub(x), &format!("| {text}"), kind);
     let typing = format!("all keys go to the machine, except {}  then: . input off  z zoom  p power  [ scroll  ? help", app.prefix_name());
     let keys = match app.screen {
-        Screen::Machines => "Enter connect  a add  E edit  x remove  c certificate  s scan  u unlock  d details  ? help  q quit",
-        Screen::Info => "Tab screens  1-9 machine  o console  p power  u unlock  b boot an ISO  r read again  v events  ? help  q quit",
+        Screen::Machines => "Enter connect  D disconnect  a add  E edit  x remove  c certificate  s scan  u unlock  d details  ? help  q quit",
+        Screen::Info => "Tab screens  o console  p power  u unlock  b boot an ISO  r read again  v events  D disconnect  ? help  q quit",
         Screen::Media => "Enter start  f choose image  n second drive  x detach  o console  u unlock  p power  Esc back  ? help  q quit",
         Screen::Console if app.typing() => &typing,
         Screen::Console => "Enter type  o open  x close  z zoom  Up/PgUp scroll  p power  e export  Esc back  ? help  q quit",
         Screen::Events => "/ filter  r read again  e export  Esc back  1-9 machine  p power  ? help  q quit",
     };
-    c.text(1, y + 1, c.w - 1, keys, Kind::Dim);
+    let mut x = 1;
+    // Two spaces separate the keys. Each one can be clicked as well.
+    for part in keys.split("  ") {
+        let n = part.chars().count();
+        if x + n > c.w {
+            break;
+        }
+        let word = part.split(' ').next().unwrap_or_default();
+        c.text(x, y + 1, n, part, Kind::Dim);
+        if let Some(hit) = hint_key(part, word) {
+            c.text(x, y + 1, word.len(), word, Kind::Head);
+            app.hits.push((Rect::new(x, y + 1, n, 1), hit));
+        }
+        x += n + 2;
+    }
+}
+
+/// What a click on a part of the bottom row does. `None`: it names several
+/// keys, or it is only text.
+fn hint_key(part: &str, word: &str) -> Option<Hit> {
+    let mut chars = word.chars();
+    Some(match (word, chars.next(), chars.next()) {
+        // Both end typing, and have no meaning without the command key.
+        _ if part.ends_with(". input off") => Hit::InputOff,
+        ("[", ..) => Hit::InputOff,
+        ("Enter", ..) => ENTER,
+        ("Esc", ..) => ESC,
+        ("Tab", ..) => Hit::Key(KeyCode::Tab),
+        (_, Some(ch), None) => key(ch),
+        _ => return None,
+    })
 }
 
 // ----- dialogs ----------------------------------------------------------------
@@ -709,7 +748,7 @@ fn text_dialog(app: &mut App, c: &mut Canvas, title: &str, text: &[(String, Kind
 const ESC: Hit = Hit::Key(KeyCode::Esc);
 const ENTER: Hit = Hit::Key(KeyCode::Enter);
 
-const HELP: [&str; 24] = [
+const HELP: [&str; 25] = [
     "Nothing is contacted until you connect to a machine.",
     "",
     "Enter    connect to the machine under the cursor",
@@ -723,6 +762,7 @@ const HELP: [&str; 24] = [
     "s        scan a network for Intel AMT",
     "/        filter the events             e    export as text",
     "d        show or hide the details",
+    "D        disconnect: stop asking the machine, close its console",
     "Media:   f chooses an image, Enter starts the machine from it,",
     "         x detaches it. Keep the program running meanwhile.",
     "Console: Enter types (after u), x closes, z zooms, arrows scroll.",
@@ -985,6 +1025,65 @@ mod tests {
         // The other machine was never asked.
         l.press("m");
         assert!(l.shown().contains("lab2 not connected"));
+    }
+
+    #[test]
+    fn disconnect_and_connect_again() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("D");
+        assert!(l.shown().contains("nuc1 is not connected"));
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        let (c, _typed) = tetron_amttui::console::Console::fake(b"testbox login: ");
+        l.app.machines[0].console = Some(c);
+        // Not while a change is running.
+        l.app.machines[0].booting = true;
+        l.press("D");
+        assert!(l.shown().contains("a change is running") && l.app.connected(0), "{}", l.shown());
+        l.app.machines[0].booting = false;
+        l.click("[ Disconnect ]");
+        let s = l.shown();
+        assert!(s.contains("MACHINES (1)") && s.contains("not connected") && s.contains("nuc1 disconnected"), "{s}");
+        assert!(!l.app.connected(0) && l.app.machines[0].console.is_none() && l.requests().is_empty());
+        // Late news of the old worker changes nothing.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(l.shown().contains("not connected"));
+        l.click("[ Connect ]");
+        l.wait_for("NUC13L3Hv5");
+        l.press("m");
+        l.click("[ Disconnect ]");
+        assert!(!l.app.connected(0));
+    }
+
+    #[test]
+    fn the_bottom_row_can_be_clicked() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.click("? help");
+        assert!(l.shown().contains("HELP"));
+        // Behind a dialog it is dead.
+        l.click("q quit");
+        assert!(!l.app.quit);
+        l.press("\x1b");
+        l.click("Enter connect");
+        l.wait_for("NUC13L3Hv5");
+        assert!(l.shown().contains("q quit"), "{}", l.shown());
+        l.click("u unlock");
+        assert!(l.app.unlocked);
+        let (c, typed) = tetron_amttui::console::Console::fake(b"testbox login: ");
+        l.app.machines[0].console = Some(c);
+        l.click("o console");
+        l.click("Enter type");
+        assert!(l.app.typing());
+        // While typing too, and nothing of it goes to the machine.
+        l.click("p power");
+        assert!(l.shown().contains("POWER: nuc1"));
+        l.press("\x1b");
+        l.click(". input off");
+        assert!(!l.app.input && typed.try_recv().is_err());
+        l.click("Esc back");
+        assert!(l.shown().contains("MACHINES (1)"));
+        l.click("q quit");
+        assert!(l.app.quit);
     }
 
     #[test]

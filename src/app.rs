@@ -719,6 +719,42 @@ impl App {
         self.open(Screen::Info);
     }
 
+    /// Is there a worker that asks this machine for its state?
+    pub fn connected(&self, i: usize) -> bool {
+        self.machines.get(i).is_some_and(|m| m.handle.is_some())
+    }
+
+    /// Stop asking a machine and close its console. Nothing on it changes.
+    fn disconnect(&mut self, i: usize) {
+        let m = &self.machines[i];
+        let name = m.target.name.clone();
+        if m.handle.is_none() {
+            return self.say(Kind::Warn, format!("{name} is not connected"));
+        }
+        // The system on the machine may be reading it.
+        if m.media.is_some() {
+            return self.say(Kind::Warn, format!("an image is attached to {name}. Detach it first (Media screen)"));
+        }
+        // Its result must not get lost.
+        if m.booting || matches!(m.state, Some(State::Busy(_))) {
+            return self.say(Kind::Warn, format!("a change is running on {name}, wait for its result"));
+        }
+        self.close_console(i);
+        let m = &mut self.machines[i];
+        if let Some(h) = m.handle.take() {
+            h.stop();
+            self.closing.push(h);
+        }
+        // Old values would look like the present state. The chosen image and
+        // the steps of the last start stay.
+        let keep = (m.image.take(), m.second.take(), std::mem::take(&mut m.steps));
+        *m = Machine::new(m.target.clone());
+        (m.image, m.second, m.steps) = keep;
+        self.current = Some(i);
+        self.open(Screen::Machines);
+        self.say(Kind::Good, format!("{name} disconnected"));
+    }
+
     fn send(&mut self, i: usize, c: Command) {
         if !self.machines[i].handle.as_ref().is_some_and(|h| h.send(c)) {
             self.say(Kind::Bad, "this machine is not connected");
@@ -1196,6 +1232,10 @@ impl App {
             KeyCode::Char('u') => self.toggle_lock(),
             KeyCode::Char('p') => self.open_power(),
             KeyCode::Char('d') => self.details = !self.details,
+            KeyCode::Char('D') => match self.meant() {
+                Some(i) => self.disconnect(i),
+                None => self.say(Kind::Warn, "no machine chosen"),
+            },
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('m') => self.open(Screen::Machines),
             KeyCode::Char('i') => self.open(Screen::Info),
