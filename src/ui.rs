@@ -7,13 +7,14 @@
 //!   97 to 119             navigation, main; details on request (d)
 //!   below 97              one pane; navigation opens on top of it
 
-use crate::app::{App, F_PASSWORD, FIELDS, Hit, Machine, Mode, NAV, Screen};
+use crate::app::{App, F_PASSWORD, FIELDS, Hit, LADYBIRD, Machine, Mode, NAV, Screen, has_desktop, in_path};
 use crate::canvas::{Canvas, Kind, Rect, TermStyle};
 use crossterm::event::KeyCode;
 use std::time::Duration;
 use tetron_amttui::amt::{BootDevice, Error, Power, PowerAction};
 use tetron_amttui::{console, media};
 use tetron_amttui::machine::State;
+use tetron_amttui::web::Place;
 
 const WIDE: usize = 120;
 const MEDIUM: usize = 97;
@@ -311,7 +312,7 @@ fn events(app: &App) -> Vec<Line> {
 }
 
 /// The details pane: more about the machine under the cursor.
-fn details(m: &Machine, width: usize) -> Vec<Line> {
+fn details(m: &Machine, web: Option<std::net::SocketAddr>, width: usize) -> Vec<Line> {
     let yes = |b: Option<bool>| match b {
         Some(true) => "enabled",
         Some(false) => "DISABLED",
@@ -340,6 +341,9 @@ fn details(m: &Machine, width: usize) -> Vec<Line> {
     if let Some(console::State::Open { address, .. }) = m.console.as_ref().map(|c| c.state()) {
         put("console", &format!("open at {address}"), Kind::Good);
         put("note", "the network link of the machine can be slow while the console is open", Kind::Dim);
+    }
+    if let Some(at) = web {
+        put("web page", &at.to_string(), Kind::Good);
     }
     if let Some(f) = &m.features {
         for (n, x) in [("SOL", f.sol), ("IDE-R", f.ider), ("KVM", f.kvm)] {
@@ -522,7 +526,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
             ("[ Certificate ]", key('c'), Kind::Head),
             ("[ Scan network ]", key('s'), Kind::Head),
         ],
-        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Console ]", key('o'), Kind::Head), ("[ Boot ISO ]", key('b'), Kind::Head), ("[ Events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Disconnect ]", key('D'), Kind::Head)],
+        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Console ]", key('o'), Kind::Head), ("[ Screen ]", key('w'), Kind::Head), ("[ Boot ISO ]", key('b'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Disconnect ]", key('D'), Kind::Head)],
         Screen::Events => &[("[ Filter ]", key('/'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)],
     };
     // The last row is for the buttons, the one above it stays empty.
@@ -570,7 +574,7 @@ fn draw_details(app: &mut App, c: &mut Canvas, r: Rect) {
     let width = a.w.saturating_sub(2);
     let i = if app.screen == Screen::Machines { Some(app.at) } else { app.current };
     let mut lines = match i.and_then(|i| app.machines.get(i)) {
-        Some(m) => details(m, width),
+        Some(m) => details(m, app.web.as_ref().map(|w| w.at()), width),
         None => vec![line("No machine chosen.", Kind::Dim)],
     };
     // An event can be longer than its row.
@@ -683,7 +687,7 @@ fn bottom(app: &mut App, c: &mut Canvas) {
     let typing = format!("all keys go to the machine, except {}  then: . input off  z zoom  p power  [ scroll  ? help", app.prefix_name());
     let keys = match app.screen {
         Screen::Machines => "Enter connect  D disconnect  a add  E edit  x remove  c certificate  s scan  u unlock  d details  ? help  q quit",
-        Screen::Info => "Tab screens  o console  p power  u unlock  b boot an ISO  r read again  v events  D disconnect  ? help  q quit",
+        Screen::Info => "o console  w screen  p power  u unlock  b boot an ISO  r read again  v events  D disconnect  ? help  q quit",
         Screen::Media => "Enter start  f choose image  n second drive  x detach  o console  u unlock  p power  Esc back  ? help  q quit",
         Screen::Console if app.typing() => &typing,
         Screen::Console => "Enter type  o open  x close  z zoom  Up/PgUp scroll  p power  e export  Esc back  ? help  q quit",
@@ -748,13 +752,14 @@ fn text_dialog(app: &mut App, c: &mut Canvas, title: &str, text: &[(String, Kind
 const ESC: Hit = Hit::Key(KeyCode::Esc);
 const ENTER: Hit = Hit::Key(KeyCode::Enter);
 
-const HELP: [&str; 25] = [
+const HELP: [&str; 26] = [
     "Nothing is contacted until you connect to a machine.",
     "",
     "Enter    connect to the machine under the cursor",
     "1 to 9   connect to that machine",
     "m i o b v  Machines, Info, Console, Media, Events   Tab  choose",
     "p        power menu and next start",
+    "w        the screen of the machine, with MeshCommander in a browser",
     "u        unlock or lock changes",
     "r        read everything again",
     "c        look at the certificate, accept a new one",
@@ -827,6 +832,58 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
             }
             c.text(a.x, a.y + a.h - 2, a.w, "Folders and .iso or .img files. A path can be pasted, letters jump.", Kind::Dim);
             buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Open (Enter) ]", ENTER, Kind::Head), ("[ Up (Backspace) ]", Hit::Key(KeyCode::Backspace), Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+        }
+        Mode::WebWhere { list, at } => {
+            let a = dialog(app, c, "SCREEN IN A BROWSER", 70.min(c.w - 4), list.len() + 6);
+            c.text(a.x, a.y, a.w, "Starts MeshCommander. Who may open its page?", Kind::Normal);
+            for (i, s) in list.iter().enumerate() {
+                let name = match &s.place {
+                    Place::Tetron(n) => format!("tetron network {n}"),
+                    Place::Local => "local network".into(),
+                };
+                c.line(a.x, a.y + 2 + i, a.w, &format!(" {}{}", column(&name, 40), s.ip), if i == at { Kind::Sel } else { Kind::Normal });
+                app.hits.push((Rect::new(a.x, a.y + 2 + i, a.w, 1), Hit::Item(i)));
+            }
+            let note = match list[at].place {
+                Place::Tetron(_) => "Only its members, from anywhere, and encrypted on the way.",
+                Place::Local => "Every computer there. The page is not encrypted on the way.",
+            };
+            c.text(a.x, a.y + a.h - 3, a.w, note, if list[at].place == Place::Local { Kind::Warn } else { Kind::Dim });
+            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Start (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+        }
+        Mode::WebOn => {
+            let (Some(url), Some(w), Some(m)) = (app.web_url(), &app.web, app.machine()) else { return };
+            let title = format!("SCREEN IN A BROWSER: {}", m.target.name);
+            let who = match &w.spot.place {
+                _ if w.everywhere => "Open to every computer that reaches this one.".into(),
+                Place::Tetron(n) => format!("Open to the tetron network {n}."),
+                Place::Local => "Open to every computer in the local network.".into(),
+            };
+            let text = [
+                ("MeshCommander is running. Its page for this machine:".to_string(), Kind::Normal),
+                (String::new(), Kind::Normal),
+                (url.clone(), Kind::Head),
+                (String::new(), Kind::Normal),
+                (who, Kind::Dim),
+                ("It has no login of its own, but asks for the AMT password. The lock of".into(), Kind::Dim),
+                ("this program does not apply there.".into(), Kind::Dim),
+                ("A black screen means that no monitor is connected.".into(), Kind::Dim),
+                ("tetron-ladybird shows the screen only in a terminal with pictures".into(), Kind::Dim),
+                ("(VTium, kitty, Ghostty, WezTerm).".into(), Kind::Dim),
+            ];
+            let a = dialog(app, c, &title, url.chars().count().max(70).min(c.w - 4), text.len() + 2);
+            for (i, (t, k)) in text.iter().enumerate() {
+                c.text(a.x, a.y + i, a.w, t, *k);
+            }
+            let mut list = vec![];
+            if has_desktop() {
+                list.push(("[ Browser (g) ]", key('g'), Kind::Sel));
+            }
+            if in_path(LADYBIRD) {
+                list.push(("[ tetron-ladybird (l) ]", key('l'), if list.is_empty() { Kind::Sel } else { Kind::Head }));
+            }
+            list.extend([("[ Stop it (x) ]", key('x'), Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)]);
+            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &list);
         }
         Mode::Found { network, list, at } => {
             let a = dialog(app, c, &format!("FOUND IN {network}"), 66.min(c.w - 4), list.len().min(c.h - 6) + 2);
@@ -929,6 +986,8 @@ mod tests {
                 export_dir: Some(dir.path().join("exports")),
                 console: console::Settings { retry: (ms(50), ms(100)), ..console::Settings::default() },
                 prefix: crate::app::DEFAULT_PREFIX,
+                web_local: true,
+                web_port: 3150,
             };
             let (tx, rx) = mpsc::channel();
             let machines = if names.is_empty() { vec![] } else { hosts::load(&list).unwrap() };
@@ -1281,6 +1340,41 @@ mod tests {
         assert!(s.contains("nuc1, MOVED HERE") && s.contains("new, NO TLS"), "{s}");
         l.press("\n");
         assert_eq!(hosts::load(&l.dir.path().join("hosts.toml")).unwrap()[0].addresses, ["192.0.2.7", "192.0.2.1"]);
+    }
+
+    #[test]
+    fn the_screen_in_a_browser_starts_and_ends() {
+        let mut l = Lab::new(&["nuc1"]);
+        // No machine, no page.
+        l.press("w");
+        assert!(l.shown().contains("choose a machine first"));
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        l.click("[ Screen ]");
+        let s = l.shown();
+        assert!(s.contains("Who may open its page?") && s.contains("local network") && s.contains("not encrypted"), "{s}");
+        l.press("\n");
+        let s = l.shown();
+        let port = l.app.web.as_ref().expect(&s).port;
+        // The stand-in is no tested meshcmd, so the page is open everywhere.
+        assert!(s.contains(&format!(":{port}/?host=192.0.2.1&user=admin&tls=0&kvm=1")) && s.contains("Open to every computer that reaches"), "{s}");
+        assert!(!s.contains("s3cret"));
+        assert_eq!(l.requests(), format!("web open {port}\n"));
+        // It goes on behind the closed dialog, and `w` shows it again.
+        l.press("\x1b");
+        assert!(!l.shown().contains("IN A BROWSER"));
+        l.press("w");
+        assert!(l.shown().contains("IN A BROWSER: nuc1"));
+        let at = l.app.web.as_ref().unwrap().at();
+        l.press("x");
+        assert!(l.app.web.is_none() && l.shown().contains("closed for everybody"));
+        assert!(std::net::TcpStream::connect(at).is_err());
+        // Only tetron was asked for, and that can not be promised here.
+        let spot = tetron_amttui::web::Spot { place: Place::Tetron("home".into()), ip: [127, 0, 0, 1].into() };
+        l.app.mode = Mode::WebWhere { list: vec![spot], at: 0 };
+        assert!(l.shown().contains("tetron network home") && l.shown().contains("Only its members"));
+        l.press("\n");
+        assert!(l.app.web.is_none() && l.shown().contains("can not be limited to tetron"), "{}", l.shown());
     }
 
     #[test]

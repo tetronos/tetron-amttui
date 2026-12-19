@@ -27,6 +27,8 @@
 here=$(dirname "$0")
 case "$*" in *s3cret*) echo "fake: password in the arguments"; exit 9 ;; esac
 env | grep -q s3cret && { echo "fake: password in the environment"; exit 9; }
+# MeshCommander only has to accept a connection here.
+[ "$1" = MeshCommander ] && { echo "web open $3" >>"$here/requests"; exec openssl s_server -quiet -accept "$3" -nocert 2>/dev/null; }
 [ "$1" = --actionfile ] || { echo "fake: no action file"; exit 9; }
 [ "$(stat -c %a "$2")" = 600 ] || { echo "fake: action file is not private"; exit 9; }
 [ "$(pwd)" = "$(dirname "$2")" ] || { echo "fake: not started in the private folder"; exit 9; }

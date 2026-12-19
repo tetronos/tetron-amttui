@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tetron_amttui::amt::{Target, Tools};
 use tetron_amttui::machine::Settings;
-use tetron_amttui::{audit, console, hosts, meshcmd, proc};
+use tetron_amttui::{audit, console, hosts, meshcmd, proc, web};
 
 const USAGE: &str = "tetron-amttui: terminal UI for Intel AMT (vPro) machines, using meshcmd
 
@@ -45,6 +45,10 @@ Options:
   --prefix CHAR       the command key of the console is Ctrl-CHAR (default ])
   --export-dir DIR    where exported screens go
                       (default ~/.local/state/tetron-amttui/exports)
+  --web PLACE         who may open the page of MeshCommander: tetron or local.
+                      It is asked each time, this is the first choice
+                      (default tetron, if it is running)
+  --web-port N        its port (default 3100, then the next free one)
   --meshcmd FILE      the meshcmd program (default: /usr/lib/tetron-amttui,
                       then the PATH)
   --curl FILE         the curl program (default: from the PATH)
@@ -61,6 +65,7 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
     let mut export_dir = audit::state_dir().map(|d| d.join("exports"));
     let mut given = false;
     let (mut console, mut prefix) = (console::Settings::default(), app::DEFAULT_PREFIX);
+    let (mut web_local, mut web_port) = (false, web::PORT);
     let mut it = std::env::args().skip(1);
     // Words without a dash, and what belongs to `boot`.
     let (mut words, mut power_off, mut second) = (vec![], false, None);
@@ -82,6 +87,14 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
             "--console-size" => (console.cols, console.rows) = parse_size(&value()?).ok_or("--console-size needs COLSxROWS, 40x10 to 500x200")?,
             "--scrollback" => console.scrollback = value()?.parse().ok().filter(|n| *n <= 200_000).ok_or("--scrollback needs a number up to 200000")?,
             "--prefix" => prefix = parse_prefix(&value()?).ok_or("--prefix needs one of a-z (not h i j m) or \\ ] ^ _")?,
+            "--web" => {
+                web_local = match value()?.as_str() {
+                    "tetron" => false,
+                    "local" => true,
+                    _ => return Err("--web needs tetron or local".into()),
+                }
+            }
+            "--web-port" => web_port = value()?.parse().ok().filter(|p| *p >= 1024).ok_or("--web-port needs a number from 1024 to 65535")?,
             "--relock" => relock = value()?.parse().ok().filter(|m| *m <= 100_000u64).ok_or("--relock needs a number of minutes")?,
             "--refresh" => {
                 let s = value()?.parse().ok().filter(|s| *s == 0 || (5..=3600).contains(s)).ok_or("--refresh needs 0, or 5 to 3600 seconds")?;
@@ -107,7 +120,7 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
     };
     let tools = Tools { meshcmd, curl };
     let relock = (relock > 0).then(|| Duration::from_secs(relock * 60));
-    Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix }, job))
+    Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix, web_local, web_port }, job))
 }
 
 /// `meshcmd` is missing: offer to get it. Our Debian package brings it along,
@@ -187,7 +200,7 @@ fn run(machines: Vec<Target>, options: Options) -> io::Result<()> {
         Ok(None) => app.status = ("this version of meshcmd was not tested with this program".into(), canvas::Kind::Warn),
         Err(e) => app.status = (e, canvas::Kind::Warn),
     }
-    let guard = TermGuard::enter()?;
+    let mut guard = TermGuard::enter()?;
     let mut out = io::stdout();
     redraw(&mut app, &mut out)?;
     let mut drawn = Instant::now();
@@ -219,6 +232,19 @@ fn run(machines: Vec<Target>, options: Options) -> io::Result<()> {
         }
         while let Ok(m) = rx.try_recv() {
             app.on_msg(m);
+            dirty = true;
+        }
+        // Another program gets the terminal until it ends. The workers go on,
+        // their news waits in the channel.
+        if let Some((program, argument)) = app.foreground.take() {
+            drop(guard);
+            let r = std::process::Command::new(&program).arg(argument).status();
+            guard = TermGuard::enter()?;
+            app.status = match r {
+                Ok(s) if s.success() => (format!("{program} was closed"), canvas::Kind::Normal),
+                Ok(s) => (format!("{program} ended with an error ({s})"), canvas::Kind::Warn),
+                Err(e) => (format!("{program}: {e}"), canvas::Kind::Bad),
+            };
             dirty = true;
         }
         dirty |= app.console().is_some_and(|c| c.take_dirty());

@@ -19,6 +19,7 @@ use tetron_amttui::console::{self, Console};
 use tetron_amttui::discover::{self, Fingerprint, Found};
 use tetron_amttui::inventory::{self, Inventory};
 use tetron_amttui::machine::{self, Command, Handle, News, Settings, State};
+use tetron_amttui::web::{self, Place, Spot, Web};
 use tetron_amttui::{audit, hosts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +201,10 @@ pub enum Mode {
     Found { network: String, list: Vec<Found>, at: usize },
     /// Choosing a file. `second`: for the second drive.
     Files { dir: PathBuf, list: Vec<(String, bool)>, at: usize, second: bool },
+    /// Where the page of MeshCommander shall be reachable.
+    WebWhere { list: Vec<Spot>, at: usize },
+    /// It runs: its address, and how to open it.
+    WebOn,
     /// A thread is at work. Esc stops waiting for it.
     Wait(String),
 }
@@ -229,6 +234,9 @@ pub struct Options {
     pub console: console::Settings,
     /// The command key of the console, as the byte of Ctrl with a letter.
     pub prefix: u8,
+    /// Offer the local network first, also when tetron is there.
+    pub web_local: bool,
+    pub web_port: u16,
 }
 
 /// Ctrl-]
@@ -272,6 +280,11 @@ pub struct App {
     closing_media: Vec<Arc<Media>>,
     /// Where the last file was chosen.
     pub last_dir: PathBuf,
+    /// MeshCommander, for all machines.
+    pub web: Option<Web>,
+    /// A program that shall have the terminal now, and its argument. The main
+    /// loop runs it.
+    pub foreground: Option<(String, String)>,
 }
 
 impl App {
@@ -304,6 +317,8 @@ impl App {
             closing_consoles: vec![],
             closing_media: vec![],
             last_dir: std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from),
+            web: None,
+            foreground: None,
         }
     }
 
@@ -331,6 +346,10 @@ impl App {
         self.closing.retain(|h| !h.finished());
         self.closing_consoles.retain(|c| !c.finished());
         self.closing_media.retain(|m| !m.finished());
+        if self.web.as_mut().is_some_and(|w| !w.alive()) {
+            self.web = None;
+            self.say(Kind::Bad, "MeshCommander has ended by itself");
+        }
         for m in &mut self.machines {
             if let Some(x) = m.media.take_if(|x| x.finished()) {
                 let why = if let media::State::Ended(w) = x.state() { w } else { String::new() };
@@ -341,6 +360,7 @@ impl App {
 
     /// Tell all workers to end. The main loop waits for `workers_left`.
     pub fn stop_all(&mut self) {
+        self.web = None;
         for m in &mut self.machines {
             self.closing.extend(m.handle.take());
             self.closing_consoles.extend(m.console.take());
@@ -577,6 +597,76 @@ impl App {
             ("Quitting detaches it. A system that still reads it can hang.".into(), Kind::Warn),
         ];
         self.mode = Mode::Ask { title: "QUIT".into(), text, yes: "[ Quit anyway (y) ]", then: Do::Quit };
+    }
+
+    // ----- the screen of a machine in a browser -------------------------------
+
+    /// Show the address of MeshCommander, or ask where it shall be reachable.
+    fn open_web(&mut self) {
+        let Some(m) = self.machine() else { return self.say(Kind::Warn, "choose a machine first (Enter)") };
+        // The worker has compared the certificate by then. The page does not.
+        let Some(address) = m.address.clone().filter(|_| !matches!(m.state, Some(State::Stopped(_)))) else {
+            return self.say(Kind::Warn, "the machine was not reached yet, try again when its state is shown");
+        };
+        if self.web.is_some() {
+            return self.mode = Mode::WebOn;
+        }
+        let list = web::spots(&address);
+        if list.is_empty() {
+            return self.say(Kind::Bad, "this computer has no address that the page could be reached at");
+        }
+        let at = if self.options.web_local { list.iter().position(|s| s.place == Place::Local).unwrap_or(0) } else { 0 };
+        self.mode = Mode::WebWhere { list, at };
+    }
+
+    fn start_web(&mut self, spot: Spot) {
+        match Web::start(&self.options.tools.meshcmd, spot, self.options.web_port) {
+            Ok(w) => {
+                self.record("-", &format!("MeshCommander started at {}", w.at()));
+                self.web = Some(w);
+                self.mode = Mode::WebOn;
+            }
+            Err(e) => self.say(Kind::Bad, e),
+        }
+    }
+
+    /// The address of the page for the chosen machine.
+    pub fn web_url(&self) -> Option<String> {
+        let (w, m) = (self.web.as_ref()?, self.machine()?);
+        Some(web::url(w.at(), m.address.as_deref()?, &m.target.user, m.target.tls))
+    }
+
+    fn key_web(&mut self, code: KeyCode) {
+        let Some(url) = self.web_url() else { return };
+        let graphical = has_desktop();
+        let code = match code {
+            KeyCode::Enter => KeyCode::Char(if graphical { 'g' } else { 'l' }),
+            c => c,
+        };
+        self.mode = Mode::WebOn;
+        match code {
+            KeyCode::Esc | KeyCode::Char('w' | 'q') => self.mode = Mode::Normal,
+            KeyCode::Char('x') => {
+                (self.web, self.mode) = (None, Mode::Normal);
+                self.record("-", "MeshCommander ended");
+                self.say(Kind::Good, "MeshCommander ended, its page is closed for everybody");
+            }
+            KeyCode::Char('l') if in_path(LADYBIRD) => self.foreground = Some((LADYBIRD.into(), url)),
+            KeyCode::Char('l') => self.say(Kind::Warn, "tetron-ladybird is not installed. Open the address in another browser"),
+            KeyCode::Char('g') if graphical => {
+                let quiet = std::process::Stdio::null;
+                match std::process::Command::new("xdg-open").arg(url).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn() {
+                    Ok(mut c) => {
+                        // Its end has to be noted, or it stays as a zombie.
+                        std::thread::spawn(move || c.wait());
+                        self.say(Kind::Good, "opened in the browser");
+                    }
+                    Err(e) => self.say(Kind::Bad, format!("xdg-open: {e}. Open the address by hand")),
+                }
+            }
+            KeyCode::Char('g') => self.say(Kind::Warn, "no desktop here. Open the address on another computer"),
+            _ => {}
+        }
     }
 
     // ----- console ------------------------------------------------------------
@@ -1152,6 +1242,17 @@ impl App {
                 }
             },
             Mode::Files { dir, list, at, second } => self.key_files(code, dir, list, at, second),
+            Mode::WebOn => self.key_web(code),
+            Mode::WebWhere { list, at } => {
+                let at = match code {
+                    KeyCode::Esc | KeyCode::Char('w' | 'q') => return,
+                    KeyCode::Enter => return self.start_web(list[at].clone()),
+                    KeyCode::Up => at.saturating_sub(1),
+                    KeyCode::Down => (at + 1).min(list.len() - 1),
+                    _ => at,
+                };
+                self.mode = Mode::WebWhere { list, at };
+            }
             Mode::Found { network, list, at } => {
                 let at = match code {
                     KeyCode::Esc => return,
@@ -1231,6 +1332,7 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('u') => self.toggle_lock(),
             KeyCode::Char('p') => self.open_power(),
+            KeyCode::Char('w') => self.open_web(),
             KeyCode::Char('d') => self.details = !self.details,
             KeyCode::Char('D') => match self.meant() {
                 Some(i) => self.disconnect(i),
@@ -1364,8 +1466,8 @@ impl App {
             Hit::Item(i) => match &mut self.mode {
                 Mode::Form(f) => f.at = i,
                 Mode::Found { at, .. } if *at != i => *at = i,
-                Mode::Files { at, .. } if *at != i => *at = i,
-                Mode::Found { .. } | Mode::Files { .. } => self.key(KeyCode::Enter, KeyModifiers::NONE),
+                Mode::Files { at, .. } | Mode::WebWhere { at, .. } if *at != i => *at = i,
+                Mode::Found { .. } | Mode::Files { .. } | Mode::WebWhere { .. } => self.key(KeyCode::Enter, KeyModifiers::NONE),
                 Mode::Power { boot, .. } => {
                     let boot = *boot;
                     self.mode = Mode::Power { at: i, boot };
@@ -1414,4 +1516,16 @@ fn own_network() -> String {
         Ok(std::net::IpAddr::V4(ip)) => format!("{}.{}.{}.0/24", ip.octets()[0], ip.octets()[1], ip.octets()[2]),
         _ => String::new(),
     }
+}
+
+/// The browser of TetronOS. It draws in the terminal.
+pub const LADYBIRD: &str = "tetron-ladybird";
+
+pub fn in_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.is_absolute() && d.join(program).is_file()))
+}
+
+/// Is there a desktop that a browser window could open on?
+pub fn has_desktop() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty())) && in_path("xdg-open")
 }

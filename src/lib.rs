@@ -14,6 +14,7 @@
 //! - `console`: the text console of a machine, serial over LAN
 //! - `media`: an image file as the CD of a machine, and starting from it
 //! - `session`: what the console and boot media have in common
+//! - `web`: MeshCommander in a browser, for the screen of a machine
 //! - `audit`: the record of every change
 //! - `proc`: starts every outside program, with a time limit
 
@@ -28,4 +29,5 @@ pub mod media;
 pub mod meshcmd;
 pub mod proc;
 pub mod session;
+pub mod web;
 pub mod wsman;

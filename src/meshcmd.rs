@@ -126,6 +126,31 @@ fn checksum(path: &Path) -> Result<String, String> {
     Ok(sum.into())
 }
 
+/// The end of a `meshcmd` file. The length of the script is in the 4 bytes
+/// before it, big endian, and the script before that.
+const MARKER: [u8; 16] = [0xB9, 0x96, 0x01, 0x58, 0x80, 0x54, 0x4A, 0x19, 0xB7, 0xF7, 0xE9, 0xBE, 0x44, 0x91, 0x4C, 0x18];
+
+/// A copy of the tested `meshcmd` whose MeshCommander page listens on one
+/// address only. `None`: it is another version, about which we know nothing.
+pub fn only_at(tool: &Tool, ip: std::net::Ipv4Addr) -> Result<Option<Vec<u8>>, String> {
+    if tested_version(tool)?.is_none() {
+        return Ok(None);
+    }
+    let file = std::fs::read(&tool.path).map_err(|e| format!("{}: {e}", tool.path.display()))?;
+    with_address(&file, ip).map(Some).ok_or_else(|| "the script in meshcmd is not as expected".into())
+}
+
+fn with_address(file: &[u8], ip: std::net::Ipv4Addr) -> Option<Vec<u8>> {
+    const LISTEN: &[u8] = b"webServer.listen(settings.localport);";
+    let (rest, len) = file.strip_suffix(&MARKER)?.split_last_chunk::<4>()?;
+    let (program, script) = rest.split_at_checked(rest.len().checked_sub(u32::from_be_bytes(*len) as usize)?)?;
+    let mut places = script.windows(LISTEN.len()).enumerate().filter(|(_, w)| *w == LISTEN);
+    let (Some((at, _)), None) = (places.next(), places.next()) else { return None };
+    let new = format!("webServer.listen({{ port: settings.localport, host: '{ip}' }});");
+    let script = [&script[..at], new.as_bytes(), &script[at + LISTEN.len()..]].concat();
+    Some([program, &script, &u32::try_from(script.len()).ok()?.to_be_bytes(), &MARKER].concat())
+}
+
 /// What it can be asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -312,6 +337,19 @@ mod tests {
         assert_eq!(ask("status600", Action::Power, 5000), Ok(Reply::Unclear));
         assert_eq!(ask("silent", Action::Power, 5000), Ok(Reply::Unclear));
         assert!(matches!(ask("hang", Action::Power, 300), Err(Failed::TimeLimit(_))));
+    }
+
+    #[test]
+    fn only_the_listen_address_is_changed() {
+        let file = |script: &[u8]| [b"PROGRAM", script, &(script.len() as u32).to_be_bytes(), &MARKER].concat();
+        let ip = [10, 77, 0, 5].into();
+        let want = file(b"a; webServer.listen({ port: settings.localport, host: '10.77.0.5' }); b");
+        assert_eq!(with_address(&file(b"a; webServer.listen(settings.localport); b"), ip), Some(want));
+        // Not there, there twice, or no script at all: nothing is guessed.
+        assert_eq!(with_address(&file(b"a; b"), ip), None);
+        assert_eq!(with_address(&file(b"webServer.listen(settings.localport);webServer.listen(settings.localport);"), ip), None);
+        assert_eq!(with_address(b"PROGRAM", ip), None);
+        assert_eq!(only_at(&fake(), ip), Ok(None));
     }
 
     #[test]
