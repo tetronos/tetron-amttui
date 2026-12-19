@@ -1,0 +1,47 @@
+# tetron-amttui
+
+Terminal UI for machines with Intel AMT (vPro). It reads the state of a machine, switches its power, opens its text console and starts it from an ISO, all over the network, also when the machine is off or its system is broken. It uses [`meshcmd`](https://github.com/Ylianst/MeshCommander) for the connections.
+
+Early version. Tested with one machine, an Intel NUC 13 Pro (AMT 16.1). Not packaged yet.
+
+## What it does
+
+| Screen | Content |
+|---|---|
+| Machines | your list, with state and addresses. Add, edit, scan a network |
+| Info | model, BIOS, CPU, memory, disks, last events |
+| Console | Serial-over-LAN: boot menu, kernel messages, login. Reconnects by itself |
+| Media | start the machine from an ISO (IDE-R) |
+| Events | the AMT event log, with a filter |
+
+Power: on, off, cycle, reset, and once from network, disk or BIOS setup.
+
+- It starts read-only. `u` unlocks changes, and every change asks first.
+- A machine is recognised by its TLS certificate. The password is only sent if it matches.
+- AMT often goes away for a short time, mostly after a power change. The program looks for it again, also at its other addresses.
+- Passwords come from private files. They are never accepted on the command line and never logged.
+
+## Build and run
+
+Needs Rust, `curl`, `openssl` and `meshcmd` 1.2.5 in the `PATH` (or `--meshcmd FILE`).
+
+```
+cargo build --release
+target/release/tetron-amttui                        # `a` adds the first machine
+target/release/tetron-amttui boot NAME IMAGE.iso    # start a machine from an image, without the screens
+target/release/tetron-amttui --help
+```
+
+AMT must be activated and have a password. The list of machines is `~/.config/tetron-amttui/hosts.toml`.
+
+## Limits
+
+- `meshcmd` can not serve images of 2 GiB or more, so they are refused. [tetron-netboot](https://github.com/tetronos/tetron-netboot) makes a small image that gets the rest over HTTP.
+- IDE-R is slow, about 400 KB/s.
+- No remote screen (KVM), and no entry of a user consent code.
+
+## Tests
+
+`cargo test` needs no AMT machine: `meshcmd` and `curl` are replaced by scripts with recorded answers.
+
+License: MPL-2.0
