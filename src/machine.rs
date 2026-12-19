@@ -12,6 +12,7 @@ use crate::amt::{self, BootDevice, Capabilities, Error, Event, Features, Link, P
 use crate::audit;
 use crate::discover::Limits;
 use crate::inventory::Inventory;
+use crate::media::{self, Image, Media};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -33,6 +34,7 @@ pub struct Settings {
     /// Wait before looking for a lost machine again: the first time, and the
     /// longest time. It doubles in between.
     pub retry: (Duration, Duration),
+    pub media: media::Settings,
     /// Where the audit log is.
     pub audit_dir: Option<PathBuf>,
 }
@@ -47,6 +49,7 @@ impl Default for Settings {
             // Longer than the slowest part takes while the machine is off.
             fresh: s(60),
             retry: (s(2), s(30)),
+            media: media::Settings::default(),
             audit_dir: audit::state_dir(),
         }
     }
@@ -107,10 +110,12 @@ pub enum Command {
     /// Read everything again.
     Read,
     Power { action: PowerAction, boot: BootDevice, asked: Instant },
+    /// Turn the machine off, attach the image, and start from it.
+    Image { image: Image, second: Option<PathBuf>, asked: Instant },
 }
 
 /// One thing the worker found out.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum News {
     State(State),
     Address(String),
@@ -124,6 +129,8 @@ pub enum News {
     Missing(&'static str, String),
     /// AMT took a power change. The machine is about to start or stop.
     Accepted,
+    /// An image is being attached. It stays until someone detaches it.
+    Media(Arc<Media>),
     /// The end of a power change.
     Result(Result<String, String>),
 }
@@ -175,6 +182,9 @@ struct Worker<'a> {
     /// itself is in use.
     state: RefCell<State>,
 }
+
+/// Name of the job in messages.
+const BOOT: &str = "Start from an image";
 
 /// Longest sleep in one piece, so that the end of the program does not wait.
 const TICK: Duration = Duration::from_millis(100);
@@ -228,7 +238,8 @@ impl Worker<'_> {
             // Without a limit if the user has to do something first.
             match self.wait(away.then_some(pause)) {
                 // Never do a power change later than it was asked for.
-                Some(Command::Power { action, .. }) => self.refuse(action, "AMT is away, nothing was sent"),
+                Some(Command::Power { action, .. }) => self.refuse(action.label(), "AMT is away, nothing was sent"),
+                Some(Command::Image { .. }) => self.refuse(BOOT, "AMT is away, nothing was sent"),
                 Some(Command::Read) => {
                     pause = first;
                     self.happened(Happened::Again);
@@ -257,7 +268,15 @@ impl Worker<'_> {
             match command {
                 Some(Command::Read) => open = Part::ALL.to_vec(),
                 Some(Command::Power { action, asked, .. }) if asked.elapsed() > self.settings.fresh => {
-                    self.refuse(action, "it had to wait too long, nothing was sent");
+                    self.refuse(action.label(), "it had to wait too long, nothing was sent");
+                }
+                Some(Command::Image { asked, .. }) if asked.elapsed() > self.settings.fresh => {
+                    self.refuse(BOOT, "it had to wait too long, nothing was sent");
+                }
+                Some(Command::Image { image, second, .. }) => {
+                    self.boot_image(&mut link, image, second);
+                    (self.news)(News::Address(link.address().to_string()));
+                    open = vec![Part::Power, Part::Capabilities, Part::Events];
                 }
                 Some(Command::Power { action, boot, .. }) => {
                     self.change_power(&mut link, action, boot);
@@ -310,21 +329,19 @@ impl Worker<'_> {
         })
     }
 
-    fn refuse(&self, a: PowerAction, why: &str) {
-        (self.news)(News::Result(Err(format!("{}: {why}", a.label()))));
+    fn refuse(&self, what: &str, why: &str) {
+        (self.news)(News::Result(Err(format!("{what}: {why}"))));
     }
 
-    /// One power change, with a record before and after it.
-    fn change_power(&self, link: &mut Link, a: PowerAction, boot: BootDevice) {
-        let machine = format!("{} ({})", self.target.name, link.address());
-        let what = format!("{}, next start: {}", a.label(), boot.label());
-        let record = |line: &str| match &self.settings.audit_dir {
-            Some(d) => audit::record(d, &machine, line),
+    /// Add a line to the audit log.
+    fn record(&self, link: &Link, line: &str) -> Result<(), String> {
+        match &self.settings.audit_dir {
+            Some(d) => audit::record(d, &format!("{} ({})", self.target.name, link.address()), line),
             None => Err("no HOME for the audit log".into()),
-        };
-        if let Err(e) = record(&format!("run {what}")) {
-            return self.refuse(a, &format!("nothing was sent, {e}"));
         }
+    }
+
+    fn set_power(&self, link: &mut Link, a: PowerAction, boot: BootDevice) -> Result<String, Error> {
         let step = |s: Step| match s {
             Step::Note(t) => self.happened(Happened::Step(t)),
             Step::Accepted(t) => {
@@ -332,7 +349,79 @@ impl Worker<'_> {
                 (self.news)(News::Accepted);
             }
         };
-        let mut result = link.set_power(a, boot, &self.settings.patience, &step, &|| !self.stopped()).map_err(|e| e.to_string());
+        let r = link.set_power(a, boot, &self.settings.patience, &step, &|| !self.stopped());
+        // It only says yes after it saw the new state. Show it now, or the
+        // screen says "done" and the old state at the same time.
+        if r.is_ok() {
+            (self.news)(News::Power(a.goal()));
+        }
+        r
+    }
+
+    /// Start the machine from an image, with a record before and after it.
+    fn boot_image(&self, link: &mut Link, image: Image, second: Option<PathBuf>) {
+        let what = format!("{BOOT} {}", image.path.display());
+        if let Err(e) = self.record(link, &format!("run {what}")) {
+            return self.refuse(BOOT, &format!("nothing was sent, {e}"));
+        }
+        let result = self.boot_steps(link, image, second);
+        let _ = self.record(link, &match &result {
+            Ok(m) => format!("done {what}: {m}"),
+            Err(m) => format!("FAILED {what}: {m}"),
+        });
+        self.happened(Happened::Ended);
+        (self.news)(News::Result(result));
+    }
+
+    /// The order is what made it work on real hardware, every time:
+    /// 1. Off first. Then AMT is on its own address and does not move to
+    ///    another one while the machine starts, which would cut the session.
+    /// 2. Attach the image, and leave this session alone from then on.
+    /// 3. Power on, once from the virtual CD.
+    fn boot_steps(&self, link: &mut Link, image: Image, second: Option<PathBuf>) -> Result<String, String> {
+        let text = |e: Error| e.to_string();
+        if link.power_state().map_err(text)? != Power::Off {
+            self.set_power(link, PowerAction::Off, BootDevice::Normal).map_err(text)?;
+        }
+        let name = image.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.happened(Happened::Step(format!("attaching {name}")));
+        let s = self.settings;
+        let media = Arc::new(Media::attach(self.target.clone(), self.tools.clone(), s.limits, s.media, image, second));
+        (self.news)(News::Media(media.clone()));
+        let end = Instant::now() + s.media.open * 4;
+        loop {
+            let problem = match media.state() {
+                media::State::Attached { .. } => break,
+                media::State::Ended(why) => why,
+                _ if self.stopped() => "stopped".into(),
+                _ if Instant::now() >= end => "no answer from AMT".into(),
+                _ => {
+                    thread::sleep(TICK);
+                    continue;
+                }
+            };
+            media.detach();
+            return Err(format!("the image could not be attached ({problem}). The machine is off."));
+        }
+        self.happened(Happened::Step(format!("{name} is attached")));
+        match self.set_power(link, PowerAction::On, BootDevice::AttachedImage) {
+            Ok(_) => Ok(format!("started from {name}")),
+            Err(e @ (Error::Unknown(_) | Error::Unconfirmed(_))) => Err(format!("{e}. The image stays attached.")),
+            Err(e) => {
+                // It was not started, so nobody reads the image.
+                media.detach();
+                Err(format!("{e}. The machine is off, the image was detached."))
+            }
+        }
+    }
+
+    /// One power change, with a record before and after it.
+    fn change_power(&self, link: &mut Link, a: PowerAction, boot: BootDevice) {
+        let what = format!("{}, next start: {}", a.label(), boot.label());
+        if let Err(e) = self.record(link, &format!("run {what}")) {
+            return self.refuse(a.label(), &format!("nothing was sent, {e}"));
+        }
+        let mut result = self.set_power(link, a, boot).map_err(|e| e.to_string());
         if let Err(m) = &mut result
             && boot != BootDevice::Normal
         {
@@ -343,12 +432,7 @@ impl Worker<'_> {
             Ok(m) => format!("done {what}: {m}"),
             Err(m) => format!("FAILED {what}: {m}"),
         };
-        let _ = record(&line);
-        // `set_power` only says yes after it saw the new state. Show it now,
-        // or the screen says "done" and the old state at the same time.
-        if result.is_ok() {
-            (self.news)(News::Power(a.goal()));
-        }
+        let _ = self.record(link, &line);
         self.happened(Happened::Ended);
         (self.news)(News::Result(result));
     }

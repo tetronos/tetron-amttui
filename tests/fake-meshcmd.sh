@@ -20,6 +20,10 @@
 # The console (`amtterm`) answers with what is typed, control characters as ^X,
 # until a file `drop` appears beside the script. With a file `busy` it does not
 # open, with `stuck` it never says a word. Opening and closing go to `requests`.
+#
+# Boot media (`amtider`) reads the CD file a little until `drop_media` appears.
+# Then it says Disconnected but goes on, as the real one does. `busy_media` and
+# the notes in `requests` work as for the console.
 here=$(dirname "$0")
 case "$*" in *s3cret*) echo "fake: password in the arguments"; exit 9 ;; esac
 env | grep -q s3cret && { echo "fake: password in the environment"; exit 9; }
@@ -35,6 +39,18 @@ silent) exit 1 ;;
 hang) trap '' TERM; echo "Connecting..."; sleep 60 ;;
 esac
 shift 2
+if [ "$(field action)" = amtider ]; then
+  trap 'echo "media closed" >>"$here/requests"; exit 0' TERM
+  echo "Connecting..."
+  [ -f "$here/busy_media" ] && { echo "Disconnected"; while :; do sleep 0.05; done; }
+  echo "media $(basename "$(field cdrom)") $(stat -c %s "$(field floppy)")" >>"$here/requests"
+  exec 4<"$(field cdrom)"
+  echo "Connected..."; echo "Started IDER..."
+  for i in 1 2 3 4 5 6 7 8; do read -r x <&4; done
+  while [ ! -f "$here/drop_media" ]; do read -r x <&4; sleep 0.05; done
+  rm "$here/drop_media"; echo "Disconnected"
+  while :; do sleep 0.05; done
+fi
 if [ "$(field action)" = amtterm ]; then
   echo "Connecting..."
   [ -f "$here/stuck" ] && { trap '' TERM; sleep 60; }

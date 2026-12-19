@@ -191,6 +191,9 @@ pub enum BootDevice {
     /// The normal start, with the text of the BIOS and the boot menu on the
     /// console. AMT does not allow it together with another device.
     OnConsole,
+    /// The image that this program has attached. Not in the menu: it only makes
+    /// sense as a part of booting an image, see `machine.rs`.
+    AttachedImage,
 }
 
 impl BootDevice {
@@ -203,6 +206,7 @@ impl BootDevice {
             BootDevice::Disk => "disk",
             BootDevice::BiosSetup => "BIOS setup",
             BootDevice::OnConsole => "normal, boot menu on console",
+            BootDevice::AttachedImage => "the attached image",
         }
     }
 
@@ -214,6 +218,7 @@ impl BootDevice {
             BootDevice::Disk => Some("ForceHardDriveBoot"),
             BootDevice::BiosSetup => Some("BIOSSetup"),
             BootDevice::OnConsole => Some("SOL"),
+            BootDevice::AttachedImage => Some("IDER"),
         }
     }
 
@@ -221,6 +226,7 @@ impl BootDevice {
         match self {
             // `meshcmd` can not do the second one, see `prepare`.
             BootDevice::Normal | BootDevice::OnConsole => None,
+            BootDevice::AttachedImage => Some("ider-cdrom"),
             BootDevice::Network => Some("pxe"),
             BootDevice::Disk => Some("hdd"),
             BootDevice::BiosSetup => Some("bios"),
@@ -378,7 +384,7 @@ impl Link<'_> {
 
     /// Look for the machine again. Its address can change with every power
     /// change, because AMT and the system share a cable but not an address.
-    fn find_again(&mut self) -> Result<(), Error> {
+    pub fn find_again(&mut self) -> Result<(), Error> {
         let Some(want) = self.target.fingerprint.filter(|_| self.target.tls) else { return Ok(()) };
         match discover::find(&self.target.addresses, want, &self.limits) {
             Search::Found(a) => {

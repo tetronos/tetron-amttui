@@ -10,7 +10,7 @@ use tetron_amttui::amt::{self, BootDevice, Error, Patience, Power, PowerAction, 
 use tetron_amttui::discover::{self, Fingerprint, Limits};
 use tetron_amttui::console::{self, Console};
 use tetron_amttui::machine::{self, Command as Ask, News, Settings, State};
-use tetron_amttui::{meshcmd, proc::PrivateDir};
+use tetron_amttui::{media, meshcmd, proc::PrivateDir};
 
 /// A TLS server that goes away with the test.
 struct Amt(Child);
@@ -241,7 +241,7 @@ fn a_lost_answer_never_causes_a_second_reset() {
 fn worker(lab: &Lab, t: Target, audit: Option<PathBuf>) -> (machine::Handle, std::sync::mpsc::Receiver<News>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let ms = Duration::from_millis;
-    let s = Settings { limits: limits(), patience: patience(), refresh: ms(100), fresh: ms(2000), retry: (ms(50), ms(200)), audit_dir: audit };
+    let s = Settings { limits: limits(), patience: patience(), refresh: ms(100), fresh: ms(2000), retry: (ms(50), ms(200)), media: media::Settings { retry: ms(50), ..media::Settings::default() }, audit_dir: audit };
     (machine::start(t, lab.tools.clone(), s, move |n| drop(tx.send(n))), rx)
 }
 
@@ -431,4 +431,96 @@ fn console_needs_the_right_machine_and_user() {
     let c = console(&lab, Target { user: "operator".into(), ..t }, |_| {});
     reaches(&c, "failed", |s| matches!(s, console::State::Failed(why) if why.contains("only for the AMT user admin")));
     assert!(lab.requests().is_empty());
+}
+
+// ----- boot media -------------------------------------------------------------
+
+/// A worker with a machine over TLS, and an image to start from.
+fn media_lab(address: &str, state: &str) -> (Lab, Amt, Target, media::Image) {
+    let (lab, server, t) = console_lab(address);
+    std::fs::write(lab.dir.path().join("state"), state).unwrap();
+    let file = lab.dir.write("test.iso", "0123456789abcde\n".repeat(20_000).as_bytes()).unwrap();
+    (lab, server, t, media::check(&file).unwrap())
+}
+
+fn start_image(image: &media::Image) -> Ask {
+    Ask::Image { image: image.clone(), second: None, asked: Instant::now() }
+}
+
+fn medium(n: News) -> Option<std::sync::Arc<media::Media>> {
+    if let News::Media(m) = n { Some(m) } else { None }
+}
+
+fn gone(m: &media::Media) {
+    m.detach();
+    let t = Instant::now();
+    while !m.finished() {
+        assert!(t.elapsed() < Duration::from_secs(5), "the image is not detached");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn starts_from_an_image_in_the_right_order() {
+    let (lab, _server, t, image) = media_lab("127.20.0.2", "on");
+    let log = lab.dir.path().join("audit");
+    let (h, rx) = worker(&lab, t, Some(log.clone()));
+    h.send(start_image(&image));
+    let m = until(&rx, medium);
+    assert_eq!(until(&rx, result), Ok("started from test.iso".into()));
+    // Off, then the image with a blank floppy, then on from the virtual CD.
+    assert_eq!(lab.requests(), ["--poweroff", "media test.iso 1474560", "--poweron --bootdevice ider-cdrom"]);
+    // What was read can be seen.
+    let t0 = Instant::now();
+    while m.progress().place == 0 || m.progress().last.is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", m.progress());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A lost connection: it is attached again, the machine is left alone.
+    std::fs::write(lab.dir.path().join("drop_media"), "").unwrap();
+    while m.losses() == 0 || !matches!(m.state(), media::State::Attached { .. }) {
+        assert!(t0.elapsed() < Duration::from_secs(16), "{:?}", m.state());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It survives the end of the worker, and ends when it is told to.
+    h.stop();
+    assert!(!m.finished());
+    gone(&m);
+    assert_eq!(lab.requests()[3..], ["media closed", "media test.iso 1474560", "media closed"]);
+    let text = std::fs::read_to_string(log.join("audit.log")).unwrap();
+    assert!(text.contains("run Start from an image") && text.contains("done Start from an image"), "{text}");
+}
+
+#[test]
+fn an_image_that_can_not_be_attached() {
+    let (lab, _server, t, image) = media_lab("127.21.0.2", "off");
+    std::fs::write(lab.dir.path().join("busy_media"), "").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ms = Duration::from_millis;
+    let s = Settings {
+        limits: limits(),
+        patience: patience(),
+        media: media::Settings { open: ms(200), retry: ms(50), ..media::Settings::default() },
+        audit_dir: Some(lab.dir.path().join("audit")),
+        ..Settings::default()
+    };
+    let h = machine::start(t, lab.tools.clone(), s, move |n| drop(tx.send(n)));
+    h.send(start_image(&image));
+    let m = until(&rx, medium);
+    assert!(until(&rx, result).unwrap_err().contains("could not be attached"));
+    // It was off, so it was not turned off, and it was never turned on.
+    gone(&m);
+    assert!(lab.requests().iter().all(|r| r == "media closed"), "{:?}", lab.requests());
+}
+
+#[test]
+fn a_start_that_is_refused_detaches_the_image() {
+    let (lab, _server, t, image) = media_lab("127.22.0.2", "off");
+    std::fs::write(lab.dir.path().join("mood"), "never").unwrap();
+    let (h, rx) = worker(&lab, t, Some(lab.dir.path().join("audit")));
+    h.send(start_image(&image));
+    let m = until(&rx, medium);
+    assert!(until(&rx, result).unwrap_err().contains("the image was detached"));
+    gone(&m);
+    assert!(!lab.requests().contains(&"--reset".to_string()));
 }

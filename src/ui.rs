@@ -12,7 +12,7 @@ use crate::canvas::{Canvas, Kind, Rect, TermStyle};
 use crossterm::event::KeyCode;
 use std::time::Duration;
 use tetron_amttui::amt::{BootDevice, Error, Power, PowerAction};
-use tetron_amttui::console;
+use tetron_amttui::{console, media};
 use tetron_amttui::machine::State;
 
 const WIDE: usize = 120;
@@ -117,6 +117,7 @@ pub fn content(app: &App, width: usize) -> Vec<Line> {
         Screen::Machines => machines(app),
         Screen::Info => app.machine().map(|m| info(m, width)).unwrap_or_default(),
         Screen::Console => vec![],
+        Screen::Media => app.machine().map(|m| media_lines(m, width)).unwrap_or_default(),
         Screen::Events => events(app),
     }
 }
@@ -220,6 +221,76 @@ fn info(m: &Machine, width: usize) -> Vec<Line> {
         v.extend([vec![], line("Last events", Kind::Head)]);
         v.extend(e.iter().take(5).map(event_line));
     }
+    v
+}
+
+/// `3.1 GB`, `812 MB`, in units of 1000 as file managers show them.
+fn bytes(n: u64) -> String {
+    match n {
+        0..1_000_000 => format!("{} KB", n / 1000),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", n as f64 / 1e6),
+        _ => format!("{:.1} GB", n as f64 / 1e9),
+    }
+}
+
+/// The image, what happened, and how far it was read.
+fn media_lines(m: &Machine, width: usize) -> Vec<Line> {
+    let d = |t: &str| (format!("{t:<14}"), Kind::Dim);
+    let n = |t: String| (t, Kind::Normal);
+    let mut v = vec![];
+    match &m.image {
+        None => {
+            v.push(vec![d("CD image"), n("none, f chooses one".into())]);
+        }
+        Some(i) => {
+            v.push(vec![d("CD image"), n(i.path.display().to_string())]);
+            let starts = match (i.bios, i.uefi) {
+                (true, true) => "UEFI and BIOS machines".into(),
+                (false, true) => "UEFI machines".into(),
+                (true, false) => "BIOS machines only".into(),
+                _ => "no start record found".to_string(),
+            };
+            v.push(vec![d(""), n(format!("{}, starts {starts}, about {} to read all of it", bytes(i.size), short(i.full_read())))]);
+        }
+    }
+    v.push(vec![d("Second drive"), n(m.second.as_ref().map_or("blank floppy (recommended)".into(), |p| p.display().to_string()))]);
+    v.push(vec![]);
+    for (at, text) in &m.steps {
+        let kind = if text.starts_with("FAILED") { Kind::Bad } else { Kind::Normal };
+        for (i, l) in wrap(text, width.saturating_sub(10)).into_iter().enumerate() {
+            v.push(vec![(format!("{:<10}", if i == 0 { at } else { "" }), Kind::Dim), (l, kind)]);
+        }
+    }
+    let Some(x) = &m.media else {
+        if m.steps.is_empty() {
+            for l in wrap("The machine is powered off, gets the image as a CD, and starts from it. Any image that the machine can start from works, nothing in it is changed.", width) {
+                v.push(line(l, Kind::Dim));
+            }
+        }
+        return v;
+    };
+    v.push(vec![]);
+    let (text, kind) = match x.state() {
+        media::State::Attaching => ("being attached".into(), Kind::Warn),
+        media::State::Attached { address, since } => (format!("attached for {} at {address}", short(since.elapsed())), Kind::Good),
+        media::State::Lost { since, why } => (format!("LOST for {}: {why}. Attaching it again.", short(since.elapsed())), Kind::Bad),
+        media::State::Ended(why) => (why, Kind::Warn),
+    };
+    v.push(vec![d("Image"), (text, kind)]);
+    let p = x.progress();
+    if let Some(last) = p.last {
+        // No percentage: a system does not read all of it, nor in order.
+        v.push(vec![d("Read"), n(format!("{} in total, {} KB/s, last {} ago, now at {} of {}", bytes(p.total), p.speed / 1000, short(last.elapsed()), bytes(p.place), bytes(x.image.size)))]);
+    }
+    if x.losses() > 0 {
+        v.push(vec![d(""), (format!("the connection was lost {} times, last: {}", x.losses(), x.last_loss()), Kind::Warn)]);
+    }
+    v.push(vec![]);
+    let hint = match &m.power {
+        Some((Power::Off, _)) => "The machine is off. The image can be detached (x).",
+        _ => "The image stays attached until you detach it. Most installers read it to the end. Text of the system shows up on the console (o) only if it uses its serial port, for example console=ttyS4,115200n8.",
+    };
+    v.extend(wrap(hint, width).into_iter().map(|l| line(l, Kind::Dim)));
     v
 }
 
@@ -408,6 +479,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     let title = match app.screen {
         Screen::Machines => format!("MACHINES ({})", app.machines.len()),
         Screen::Info => format!("INFO: {name}"),
+        Screen::Media => format!("MEDIA: {name}"),
         Screen::Console => format!("CONSOLE: {name}  {}", console_word(app).0),
         Screen::Events => {
             let f = match (app.filtering, app.filter.as_str()) {
@@ -425,6 +497,13 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     }
     let list: &[(&str, Hit, Kind)] = match app.screen {
         Screen::Console => &[],
+        Screen::Media if app.machine().is_some_and(|m| m.media.is_some()) => &[("[ Detach ]", key('x'), Kind::Head), ("[ Console ]", key('o'), Kind::Head), ("[ Power ]", key('p'), Kind::Head)],
+        Screen::Media => &[
+            ("[ Start from this image ]", ENTER, Kind::Sel),
+            ("[ Choose image ]", key('f'), Kind::Head),
+            ("[ Second drive ]", key('n'), Kind::Head),
+            ("[ Console ]", key('o'), Kind::Head),
+        ],
         Screen::Machines if app.machines.is_empty() => &[("[ Add ]", key('a'), Kind::Head), ("[ Scan network ]", key('s'), Kind::Head)],
         Screen::Machines => &[
             ("[ Connect ]", Hit::Key(KeyCode::Enter), Kind::Sel),
@@ -434,7 +513,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
             ("[ Certificate ]", key('c'), Kind::Head),
             ("[ Scan network ]", key('s'), Kind::Head),
         ],
-        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Open console ]", key('o'), Kind::Head), ("[ All events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head)],
+        Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Open console ]", key('o'), Kind::Head), ("[ Boot an ISO ]", key('b'), Kind::Head), ("[ All events ]", key('v'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head)],
         Screen::Events => &[("[ Filter ]", key('/'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)],
     };
     // The last row is for the buttons, the one above it stays empty.
@@ -450,7 +529,7 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     app.rows = rows;
     let body = &lines[head..];
     let cursor = match app.screen {
-        Screen::Info | Screen::Console => None,
+        Screen::Info | Screen::Console | Screen::Media => None,
         Screen::Machines => (!app.machines.is_empty()).then_some(app.at),
         Screen::Events => (!app.events().is_empty()).then_some(app.at),
     };
@@ -595,7 +674,8 @@ fn bottom(app: &mut App, c: &mut Canvas) {
     let typing = format!("all keys go to the machine, except {}  then: . input off  z zoom  p power  [ scroll  ? help", app.prefix_name());
     let keys = match app.screen {
         Screen::Machines => "Enter connect  a add  E edit  x remove  c certificate  s scan  u unlock  d details  ? help  q quit",
-        Screen::Info => "Tab screens  1-9 machine  o console  p power  u unlock  r read again  v events  e export  ? help  q quit",
+        Screen::Info => "Tab screens  1-9 machine  o console  p power  u unlock  b boot an ISO  r read again  v events  ? help  q quit",
+        Screen::Media => "Enter start  f choose image  n second drive  x detach  o console  u unlock  p power  Esc back  ? help  q quit",
         Screen::Console if app.typing() => &typing,
         Screen::Console => "Enter type  o open  x close  z zoom  Up/PgUp scroll  p power  e export  Esc back  ? help  q quit",
         Screen::Events => "/ filter  r read again  e export  Esc back  1-9 machine  p power  ? help  q quit",
@@ -629,12 +709,12 @@ fn text_dialog(app: &mut App, c: &mut Canvas, title: &str, text: &[(String, Kind
 const ESC: Hit = Hit::Key(KeyCode::Esc);
 const ENTER: Hit = Hit::Key(KeyCode::Enter);
 
-const HELP: [&str; 22] = [
+const HELP: [&str; 24] = [
     "Nothing is contacted until you connect to a machine.",
     "",
     "Enter    connect to the machine under the cursor",
     "1 to 9   connect to that machine",
-    "m i o v  Machines, Info, Console, Events   Tab  choose a screen",
+    "m i o b v  Machines, Info, Console, Media, Events   Tab  choose",
     "p        power menu and next start",
     "u        unlock or lock changes",
     "r        read everything again",
@@ -643,6 +723,8 @@ const HELP: [&str; 22] = [
     "s        scan a network for Intel AMT",
     "/        filter the events             e    export as text",
     "d        show or hide the details",
+    "Media:   f chooses an image, Enter starts the machine from it,",
+    "         x detaches it. Keep the program running meanwhile.",
     "Console: Enter types (after u), x closes, z zooms, arrows scroll.",
     "         While typing, Ctrl-] is the command key: . ends typing,",
     "         z zooms, p opens the power menu, twice sends it.",
@@ -689,6 +771,22 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
         Mode::Scan(text) => {
             let t = [(format!("Network: {text}_"), Kind::Head), ("Every address in it is asked whether it is Intel AMT. No password is sent. Only scan a network that is yours.".into(), Kind::Normal)];
             text_dialog(app, c, "SCAN NETWORK", &t, &[("[ Scan (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+        }
+        Mode::Files { dir, list, at, second } => {
+            let title = if second { "SECOND DRIVE" } else { "CD IMAGE" };
+            let a = dialog(app, c, title, 72.min(c.w - 4), list.len().clamp(8, 20).min(c.h - 6) + 4);
+            let shown = dir.display().to_string();
+            // The end of a long path says more than its start.
+            let skip = shown.chars().count().saturating_sub(a.w);
+            c.text(a.x, a.y, a.w, &shown.chars().skip(skip).collect::<String>(), Kind::Dim);
+            let rows = a.h.saturating_sub(4).max(1);
+            let skip = (at + 1).saturating_sub(rows);
+            for (row, (i, (n, is_dir))) in list.iter().enumerate().skip(skip).take(rows).enumerate() {
+                c.line(a.x, a.y + 1 + row, a.w, &format!(" {n}{}", if *is_dir { "/" } else { "" }), if i == at { Kind::Sel } else { Kind::Normal });
+                app.hits.push((Rect::new(a.x, a.y + 1 + row, a.w, 1), Hit::Item(i)));
+            }
+            c.text(a.x, a.y + a.h - 2, a.w, "Folders and .iso or .img files. A path can be pasted, letters jump.", Kind::Dim);
+            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Open (Enter) ]", ENTER, Kind::Head), ("[ Up (Backspace) ]", Hit::Key(KeyCode::Backspace), Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
         }
         Mode::Found { network, list, at } => {
             let a = dialog(app, c, &format!("FOUND IN {network}"), 66.min(c.w - 4), list.len().min(c.h - 6) + 2);
@@ -781,6 +879,7 @@ mod tests {
                 list: list.clone(),
                 tools: Tools { meshcmd: meshcmd::locate(Some(&dir.path().join("fake-meshcmd.sh"))).unwrap(), curl: dir.path().join("fake-curl.sh").display().to_string() },
                 settings: Settings {
+                    media: media::Settings { retry: ms(50), ..media::Settings::default() },
                     limits: Limits { connect: ms(300), ..Limits::default() },
                     patience: Patience { tries: 2, gap: ms(50), confirm: ms(500), look: ms(20) },
                     audit_dir: Some(dir.path().join("audit")),
@@ -898,7 +997,7 @@ mod tests {
         l.press("o");
         assert!(l.shown().contains("testbox login:") && l.shown().contains("input off"), "{}", l.shown());
         // Locked: no key goes to the machine.
-        l.press("\nab");
+        l.press("\naa");
         assert!(l.shown().contains("locked: press u") && typed.try_recv().is_err());
         l.press("u\nqp");
         l.app.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -929,6 +1028,83 @@ mod tests {
         let file = std::fs::read_dir(l.dir.path().join("exports")).unwrap().next().unwrap().unwrap().path();
         assert!(std::fs::read_to_string(file).unwrap().contains("testbox login:"));
         assert!(l.shown().contains("The console is not open"));
+    }
+
+    #[test]
+    fn choose_an_image_and_ask_before_the_start() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        l.press("b");
+        assert!(l.shown().contains("none, f chooses one") && l.shown().contains("blank floppy"), "{}", l.shown());
+        // The chooser shows folders and images only.
+        let dir = l.dir.path().join("files");
+        std::fs::create_dir_all(dir.join("more")).unwrap();
+        for f in ["a.iso", "b.txt", "more/c.ISO"] {
+            std::fs::write(dir.join(f), "no start record").unwrap();
+        }
+        l.app.last_dir = dir.clone();
+        l.press("f");
+        let s = l.shown();
+        assert!(s.contains("a.iso") && s.contains("more/") && !s.contains("b.txt"), "{s}");
+        l.press("m\n");
+        assert!(l.shown().contains("c.ISO"));
+        l.app.key(KeyCode::Backspace, KeyModifiers::NONE);
+        l.press("a\n");
+        assert!(l.shown().contains("no start record found"), "{}", l.shown());
+        // A pasted path, also one that is wrong.
+        l.press("f");
+        l.app.paste("/no/such.iso");
+        assert!(l.shown().contains("No such file") && l.shown().contains("CD IMAGE"));
+        l.app.paste(&dir.join("more/c.ISO").display().to_string());
+        assert!(l.shown().contains("more/c.ISO"));
+        // Locked, then the question with its warnings. Enter is no yes.
+        l.press("\n");
+        assert!(l.shown().contains("locked: press u"));
+        l.press("u\n\n");
+        let s = l.shown();
+        assert!(s.contains("from c.ISO?") && s.contains("powered off hard") && s.contains("No start record"), "{s}");
+        l.press("\x1b");
+        assert!(l.requests().is_empty() && l.app.machines[0].media.is_none());
+    }
+
+    #[test]
+    fn an_image_in_use_is_not_taken_away_by_accident() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        let file = l.dir.write("x.iso", b"data").unwrap();
+        let image = media::check(&file).unwrap();
+        let m = &mut l.app.machines[0];
+        // It looks for a machine that does not answer. That is enough here.
+        m.media = Some(std::sync::Arc::new(media::Media::attach(
+            Target { addresses: vec!["127.23.0.9".into()], ..m.target.clone() },
+            l.app.options.tools.clone(),
+            l.app.options.settings.limits,
+            l.app.options.settings.media,
+            image,
+            None,
+        )));
+        l.press("bx");
+        assert!(l.shown().contains("Detach anyway") && !l.app.machines[0].media.as_ref().unwrap().finished());
+        l.press("\x1bq");
+        assert!(l.shown().contains("Quit anyway") && !l.app.quit);
+        l.press("\x1bupu$$\n");
+        l.press("\x1b");
+        l.press("mx");
+        assert!(l.shown().contains("Detach it first"), "{}", l.shown());
+        // Off: nothing is asked.
+        l.app.machines[0].power = Some((Power::Off, Instant::now()));
+        l.press("bx");
+        let end = Instant::now() + Duration::from_secs(5);
+        while l.app.machines[0].media.is_some() {
+            assert!(Instant::now() < end);
+            l.app.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(l.shown().contains("image: detached"));
+        l.press("q");
+        assert!(l.app.quit);
     }
 
     #[test]

@@ -120,9 +120,9 @@ fn json(s: &str) -> String {
 
 /// A private folder with the action file. The password is in it, so it should
 /// be dropped as soon as `meshcmd` does not need it any more.
-fn action_file(login: Login, action: &str) -> Result<(PrivateDir, PathBuf), Failed> {
+fn action_file(login: Login, action: &str, more: &str) -> Result<(PrivateDir, PathBuf), Failed> {
     let settings = format!(
-        "{{\"action\":{},\"hostname\":{},\"username\":{},\"password\":{},\"tls\":{}}}",
+        "{{\"action\":{},\"hostname\":{},\"username\":{},\"password\":{},\"tls\":{}{more}}}",
         json(action),
         json(login.address),
         json(login.user),
@@ -136,12 +136,9 @@ fn action_file(login: Login, action: &str) -> Result<(PrivateDir, PathBuf), Fail
 
 /// The only user `meshcmd` logs in as for the console and for boot media,
 /// whatever it is told (a bug in version 1.2.5).
-pub const CONSOLE_USER: &str = "admin";
+pub const REDIRECTION_USER: &str = "admin";
 
-/// What it prints once the console is open. Text of the machine follows.
-pub const CONSOLE_STARTED: &str = "Started Serial-over-LAN...";
-
-/// A console session of `meshcmd` in a pseudo-terminal.
+/// A console or boot media session of `meshcmd` in a pseudo-terminal.
 pub struct Session {
     child: Child,
     pub terminal: File,
@@ -149,9 +146,24 @@ pub struct Session {
     pub secret: Option<PrivateDir>,
 }
 
-/// Start a console session. It is open when `CONSOLE_STARTED` was printed.
+/// Start a console session. It prints when it is open.
 pub fn console(tool: &Tool, login: Login, cols: u16, rows: u16) -> Result<Session, Failed> {
-    let (dir, file) = action_file(login, "amtterm")?;
+    start(tool, action_file(login, "amtterm", "")?, cols, rows)
+}
+
+/// Start to serve two image files as a virtual CD and a virtual floppy. The
+/// machine sees them at once, also while it runs.
+pub fn media(tool: &Tool, login: Login, cd: &Path, floppy: &Path) -> Result<Session, Failed> {
+    let text = |p: &Path| p.to_str().map(json).ok_or_else(|| Failed::Start(format!("{}: the name is not valid text", p.display())));
+    // `timeout` is how long AMT keeps the session without hearing from us, in
+    // milliseconds, at most 16 bits. The usual 30000 is short for a network
+    // port that restarts. `meshcmd` also ends by itself when nothing was read
+    // for as many seconds, which is 18 hours.
+    let more = format!(",\"iderstart\":\"onreboot\",\"timeout\":65535,\"cdrom\":{},\"floppy\":{}", text(cd)?, text(floppy)?);
+    start(tool, action_file(login, "amtider", &more)?, 80, 24)
+}
+
+fn start(tool: &Tool, (dir, file): (PrivateDir, PathBuf), cols: u16, rows: u16) -> Result<Session, Failed> {
     let mut cmd = Command::new(&tool.path);
     cmd.arg("--actionfile").arg(&file).current_dir(dir.path());
     let (child, terminal) = proc::spawn_in_pty(&mut cmd, cols, rows).map_err(|e| Failed::Start(format!("{}: {e}", tool.path.display())))?;
@@ -185,7 +197,7 @@ impl Drop for Session {
 pub fn run(tool: &Tool, login: Login, action: Action, limit: Duration) -> Result<Reply, Failed> {
     // The folder lives until the end of this function, and with it the file
     // that holds the password.
-    let (dir, file) = action_file(login, action.name())?;
+    let (dir, file) = action_file(login, action.name(), "")?;
     let mut cmd = Command::new(&tool.path);
     cmd.arg("--actionfile").arg(&file).current_dir(dir.path());
     // It takes these two only as arguments, not from the file. They are no

@@ -1,6 +1,7 @@
 //! tetron-amttui: terminal UI for Intel AMT (vPro) machines, around `meshcmd`.
 
 mod app;
+mod boot;
 mod canvas;
 mod export;
 mod keys;
@@ -21,8 +22,18 @@ use tetron_amttui::{audit, console, hosts, meshcmd, proc};
 const USAGE: &str = "tetron-amttui: terminal UI for Intel AMT (vPro) machines, using meshcmd
 
 usage: tetron-amttui [options]
+       tetron-amttui boot HOST IMAGE [--power-off] [--second FILE] [options]
 
 It starts on the list of machines and contacts nothing until one is chosen.
+
+`boot` starts the machine HOST of the list from a CD image and serves the image
+until the machine is off again. It ends with 0 then, and with 1 on a failure.
+  --power-off         allow it to turn off a machine that is on (hard, not a
+                      clean shutdown). Without this it refuses
+  --second FILE       image for the second drive, a virtual floppy
+                      (default: a blank one, which Linux needs)
+
+Options:
 
   --hosts FILE        list of machines, mode 0600
                       (default ~/.config/tetron-amttui/hosts.toml)
@@ -43,7 +54,7 @@ It starts on the list of machines and contacts nothing until one is chosen.
 Passwords are read from private files and are never accepted here.
 Changes are recorded in ~/.local/state/tetron-amttui/audit.log";
 
-fn parse_args() -> Result<(Vec<Target>, Options), String> {
+fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
     let mut settings = Settings::default();
     let (mut list, mut tool, mut curl) = (hosts::default_path(), None, "curl".to_string());
     let mut relock = 15;
@@ -51,6 +62,8 @@ fn parse_args() -> Result<(Vec<Target>, Options), String> {
     let mut given = false;
     let (mut console, mut prefix) = (console::Settings::default(), app::DEFAULT_PREFIX);
     let mut it = std::env::args().skip(1);
+    // Words without a dash, and what belongs to `boot`.
+    let (mut words, mut power_off, mut second) = (vec![], false, None);
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
@@ -74,15 +87,23 @@ fn parse_args() -> Result<(Vec<Target>, Options), String> {
                 let s = value()?.parse().ok().filter(|s| *s == 0 || (5..=3600).contains(s)).ok_or("--refresh needs 0, or 5 to 3600 seconds")?;
                 settings.refresh = Duration::from_secs(s);
             }
+            "--power-off" => power_off = true,
+            "--second" => second = Some(PathBuf::from(value()?)),
+            _ if !a.starts_with('-') => words.push(a),
             _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
         }
     }
+    let job = match words.as_slice() {
+        [] if !power_off && second.is_none() => None,
+        [cmd, name, image] if cmd == "boot" => Some(boot::Job { name: name.clone(), image: image.into(), second, power_off }),
+        _ => return Err(format!("expected: boot HOST IMAGE\n\n{USAGE}")),
+    };
     let list = list.ok_or("no HOME, use --hosts")?;
     // No list is normal at the first start. A list that was named must exist.
     let machines = if given || list.exists() { hosts::load(&list)? } else { vec![] };
     let tools = Tools { meshcmd: meshcmd::locate(tool.as_deref()).map_err(|e| format!("{e}. Use --meshcmd FILE."))?, curl };
     let relock = (relock > 0).then(|| Duration::from_secs(relock * 60));
-    Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix }))
+    Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix }, job))
 }
 
 /// `100x31` as columns and rows.
@@ -204,7 +225,10 @@ fn run(machines: Vec<Target>, options: Options) -> io::Result<()> {
 
 fn main() {
     proc::sweep();
-    let r = parse_args().and_then(|(m, o)| run(m, o).map_err(|e| e.to_string()));
+    let r = parse_args().and_then(|(m, o, job)| match job {
+        Some(job) => boot::run(m, o.tools, o.settings, job),
+        None => run(m, o).map_err(|e| e.to_string()),
+    });
     if let Err(e) = r {
         eprintln!("tetron-amttui: {e}");
         std::process::exit(1);

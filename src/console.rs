@@ -13,12 +13,10 @@
 //! Keystrokes are never logged.
 
 use crate::amt::{Target, Tools};
-use crate::discover::{self, Limits, Search};
-use crate::meshcmd::{self, CONSOLE_STARTED, CONSOLE_USER, Login, Session};
-use crate::proc::Failed;
-use std::io::{ErrorKind, Read, Write};
+use crate::discover::Limits;
+use crate::session::{self, Got, NotOpen, Watch, What};
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroU16;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -282,7 +280,7 @@ enum End {
 const TICK: Duration = Duration::from_millis(20);
 
 /// `HH:MM:SS` local time. The standard library has no time zones.
-fn clock() -> String {
+pub fn clock() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
     // SAFETY: `tm` is plain data, and localtime_r only writes into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -294,11 +292,6 @@ fn clock() -> String {
 
 /// Keep a session open until the user closes it.
 fn work(target: &Target, tools: &Tools, limits: &Limits, settings: &Settings, shared: &Shared, input: &Receiver<Vec<u8>>) {
-    // `meshcmd` would send the password with another user name. It would be
-    // refused, and AMT would count it as an attack.
-    if target.user != CONSOLE_USER {
-        return shared.set(State::Failed(format!("meshcmd can open the console only for the AMT user {CONSOLE_USER}, not for {}", target.user)));
-    }
     // Every second counts after a restart, so one look at the certificate has
     // to do. The text of the first seconds is lost with a longer search.
     let limits = Limits { settle: Duration::ZERO, ..*limits };
@@ -341,51 +334,13 @@ fn work(target: &Target, tools: &Tools, limits: &Limits, settings: &Settings, sh
 
 /// One session, from looking for the machine to the end.
 fn session(target: &Target, tools: &Tools, limits: &Limits, settings: &Settings, shared: &Shared, input: &Receiver<Vec<u8>>, gap: bool) -> End {
-    let found = match (target.tls, target.fingerprint) {
-        (true, None) => return End::Never("no certificate accepted for this machine yet".into()),
-        (true, Some(want)) => match discover::find(&target.addresses, want, limits) {
-            Search::Found(a) => Some(a),
-            Search::Nothing => None,
-            Search::WrongCertificate { address, .. } => return End::NotOpened(format!("{address} shows a different certificate, password not sent")),
-        },
-        (false, _) => target.addresses.iter().find(|a| discover::port_open(a, port(false), limits.connect)).cloned(),
+    let what = What::Console { cols: settings.cols.get(), rows: settings.rows.get() };
+    let (mut s, address, rest) = match session::open(target, tools, limits, &what, settings.open, &|| shared.should_end()) {
+        Ok(x) => x,
+        Err(NotOpen::Stopped) => return End::Ours,
+        Err(NotOpen::Again(m)) => return End::NotOpened(m),
+        Err(NotOpen::Never(m)) => return End::Never(m),
     };
-    let Some(address) = found else { return End::NotOpened("AMT not found".into()) };
-    let password = match crate::hosts::read_password(&target.pass_file) {
-        Ok(p) => p,
-        Err(e) => return End::Never(e),
-    };
-    if shared.should_end() {
-        return End::Ours;
-    }
-    let login = Login { address: &address, user: CONSOLE_USER, password: &password, tls: target.tls };
-    let mut s = match meshcmd::console(&tools.meshcmd, login, settings.cols.get(), settings.rows.get()) {
-        Ok(s) => s,
-        Err(Failed::Start(m)) => return End::Never(m),
-        Err(Failed::TimeLimit(_)) => return End::NotOpened("no answer".into()),
-    };
-
-    // First the messages of `meshcmd`, until it says that the console is open.
-    let limit = Instant::now() + settings.open;
-    let mut head: Vec<u8> = vec![];
-    let rest = loop {
-        if shared.should_end() {
-            return End::Ours;
-        }
-        if Instant::now() >= limit {
-            return End::NotOpened("no answer".into());
-        }
-        match read(&mut s) {
-            Got::Bytes(b) => head.extend(b),
-            Got::Nothing => continue,
-            Got::End => return End::NotOpened("AMT did not open it. Another program may use the console, AMT allows only one".into()),
-        }
-        if let Some(at) = head.windows(CONSOLE_STARTED.len()).position(|w| w == CONSOLE_STARTED.as_bytes()) {
-            break head.split_off(at + CONSOLE_STARTED.len());
-        }
-    };
-    // The password was read by now, so it does not have to stay on disk.
-    s.secret = None;
     // Keys from before belong to the old session.
     while input.try_recv().is_ok() {}
     shared.heard.store(false, Ordering::Relaxed);
@@ -398,7 +353,7 @@ fn session(target: &Target, tools: &Tools, limits: &Limits, settings: &Settings,
     let mut own_line = true;
     let mut last_words: Vec<u8> = vec![];
     let mut typed: Vec<u8> = vec![];
-    let mut watch = Watch { pid: s.pid(), next: Instant::now(), since: None };
+    let mut watch = Watch::new(s.pid(), target.tls);
     loop {
         if shared.should_end() {
             return End::Ours;
@@ -433,105 +388,23 @@ fn session(target: &Target, tools: &Tools, limits: &Limits, settings: &Settings,
                 Err(_) => return End::Lost("meshcmd ended"),
             }
         }
-        match read(&mut s) {
-            Got::Bytes(b) => first = b,
+        match session::read(&mut s, TICK) {
+            Got::Bytes(b) => {
+                watch.alive();
+                first = b;
+            }
             Got::Nothing => {}
             Got::End => return End::Lost("AMT closed it"),
         }
-        if watch.dead(settings.silent, port(target.tls)) {
+        if watch.dead(settings.silent) {
             return End::Lost("no sign of life");
         }
     }
 }
 
-/// Port for the console, with and without TLS.
-fn port(tls: bool) -> u16 {
-    if tls { 16995 } else { 16994 }
-}
-
-enum Got {
-    Bytes(Vec<u8>),
-    Nothing,
-    End,
-}
-
-/// Wait a moment for output.
-fn read(s: &mut Session) -> Got {
-    let mut p = libc::pollfd { fd: s.terminal.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid entry. A signal or an error only means "look again".
-    unsafe { libc::poll(&mut p, 1, TICK.as_millis() as i32) };
-    let mut buf = [0u8; 8192];
-    match s.terminal.read(&mut buf) {
-        Ok(0) => Got::End,
-        Ok(n) => Got::Bytes(buf[..n].to_vec()),
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Got::Nothing,
-        // Linux reports an input/output error when the other side is closed.
-        Err(_) => Got::End,
-    }
-}
-
-/// Notices a dead connection.
-///
-/// When AMT is gone or has moved to another address, nobody tells `meshcmd`:
-/// the connection just stays quiet, as it does with a machine that prints
-/// nothing. But `meshcmd` sends a sign of life every 2 seconds, and Linux knows
-/// whether the other side confirmed it.
-struct Watch {
-    pid: u32,
-    next: Instant,
-    since: Option<Instant>,
-}
-
-impl Watch {
-    fn dead(&mut self, limit: Duration, port: u16) -> bool {
-        let now = Instant::now();
-        if now < self.next {
-            return false;
-        }
-        self.next = now + Duration::from_millis(500);
-        let proc = format!("/proc/{}", self.pid);
-        let sockets: Vec<String> = std::fs::read_dir(format!("{proc}/fd"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|f| std::fs::read_link(f.path()).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_string))
-            .collect();
-        let waiting = ["tcp", "tcp6"].iter().any(|t| std::fs::read_to_string(format!("{proc}/net/{t}")).is_ok_and(|t| unconfirmed(&t, &sockets, port)));
-        if !waiting {
-            self.since = None;
-            return false;
-        }
-        now.duration_since(*self.since.get_or_insert(now)) >= limit
-    }
-}
-
-/// Does one of these sockets hold data that the other side has not confirmed?
-/// That is normal for a moment, and a sign of a dead connection if it stays.
-/// `table` is `/proc/net/tcp`, see
-/// https://www.kernel.org/doc/html/latest/networking/proc_net_tcp.html
-fn unconfirmed(table: &str, sockets: &[String], port: u16) -> bool {
-    table.lines().skip(1).any(|l| {
-        // Number, local, remote, state, queues, timer, repeats, user, probes, socket.
-        let f: Vec<&str> = l.split_whitespace().collect();
-        f.len() > 9
-            && f[2].ends_with(&format!(":{port:04X}"))
-            && sockets.iter().any(|s| s == f[9])
-            && !f[4].starts_with("00000000:")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn data_without_a_confirmation() {
-        let t = "head\n 0: 0100007F:1234 C700A8C0:4263 01 00000008:00000000 01:00000014 00000003 1000 0 777 2 0\n 1: 0100007F:1235 C700A8C0:4263 01 00000000:00000000 00:00000000 00000000 1000 0 888 2 0\n";
-        let s = |n: &str| vec![n.to_string()];
-        assert!(unconfirmed(t, &s("777"), 16995));
-        // Another port, all confirmed, not ours.
-        assert!(!unconfirmed(t, &s("777"), 16994) && !unconfirmed(t, &s("888"), 16995) && !unconfirmed(t, &s("999"), 16995));
-    }
 
     #[test]
     fn all_lines_in_order() {

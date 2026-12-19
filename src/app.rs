@@ -7,6 +7,9 @@
 
 use crate::canvas::{Kind, Rect};
 use crate::keys;
+use std::path::Path;
+use std::sync::Arc;
+use tetron_amttui::media::{self, Image, Media};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -23,10 +26,11 @@ pub enum Screen {
     Machines,
     Info,
     Console,
+    Media,
     Events,
 }
 
-pub const NAV: [Screen; 4] = [Screen::Machines, Screen::Info, Screen::Console, Screen::Events];
+pub const NAV: [Screen; 5] = [Screen::Machines, Screen::Info, Screen::Console, Screen::Media, Screen::Events];
 
 impl Screen {
     pub fn title(self) -> &'static str {
@@ -34,6 +38,7 @@ impl Screen {
             Screen::Machines => "Machines",
             Screen::Info => "Info",
             Screen::Console => "Console",
+            Screen::Media => "Media",
             Screen::Events => "Events",
         }
     }
@@ -67,6 +72,15 @@ pub struct Machine {
     pub missing: Vec<(&'static str, String)>,
     /// The text console, while the user has it open.
     pub console: Option<Console>,
+    /// The image that was chosen, and the file for the second drive.
+    pub image: Option<Image>,
+    pub second: Option<PathBuf>,
+    /// The image that is attached.
+    pub media: Option<Arc<Media>>,
+    /// A start from the image is running.
+    pub booting: bool,
+    /// What happened while starting from the image, with the time of day.
+    pub steps: Vec<(String, String)>,
     /// Result of the last power change.
     pub last: Option<(Result<String, String>, Instant)>,
 }
@@ -87,6 +101,11 @@ impl Machine {
             events: None,
             missing: vec![],
             console: None,
+            image: None,
+            second: None,
+            media: None,
+            booting: false,
+            steps: vec![],
             last: None,
         }
     }
@@ -160,6 +179,9 @@ pub enum Do {
     Power(PowerAction, BootDevice),
     Save(Draft),
     Remove(String),
+    Image,
+    Detach,
+    Quit,
 }
 
 /// What is on top of the screen.
@@ -176,6 +198,8 @@ pub enum Mode {
     /// The network that is typed.
     Scan(String),
     Found { network: String, list: Vec<Found>, at: usize },
+    /// Choosing a file. `second`: for the second drive.
+    Files { dir: PathBuf, list: Vec<(String, bool)>, at: usize, second: bool },
     /// A thread is at work. Esc stops waiting for it.
     Wait(String),
 }
@@ -245,6 +269,9 @@ pub struct App {
     /// Workers that were told to end.
     closing: Vec<Handle>,
     closing_consoles: Vec<Console>,
+    closing_media: Vec<Arc<Media>>,
+    /// Where the last file was chosen.
+    pub last_dir: PathBuf,
 }
 
 impl App {
@@ -275,6 +302,8 @@ impl App {
             runs: 0,
             closing: vec![],
             closing_consoles: vec![],
+            closing_media: vec![],
+            last_dir: std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from),
         }
     }
 
@@ -301,6 +330,13 @@ impl App {
         }
         self.closing.retain(|h| !h.finished());
         self.closing_consoles.retain(|c| !c.finished());
+        self.closing_media.retain(|m| !m.finished());
+        for m in &mut self.machines {
+            if let Some(x) = m.media.take_if(|x| x.finished()) {
+                let why = if let media::State::Ended(w) = x.state() { w } else { String::new() };
+                m.steps.push((console::clock(), format!("image: {why}")));
+            }
+        }
     }
 
     /// Tell all workers to end. The main loop waits for `workers_left`.
@@ -308,7 +344,9 @@ impl App {
         for m in &mut self.machines {
             self.closing.extend(m.handle.take());
             self.closing_consoles.extend(m.console.take());
+            self.closing_media.extend(m.media.take());
         }
+        self.closing_media.iter().for_each(|m| m.detach());
         self.closing_consoles.iter().for_each(Console::stop);
         self.closing.iter().for_each(Handle::stop);
     }
@@ -316,7 +354,8 @@ impl App {
     pub fn workers_left(&mut self) -> usize {
         self.closing.retain(|h| !h.finished());
         self.closing_consoles.retain(|c| !c.finished());
-        self.closing.len() + self.closing_consoles.len()
+        self.closing_media.retain(|m| !m.finished());
+        self.closing.len() + self.closing_consoles.len() + self.closing_media.len()
     }
 
     // ----- messages -----------------------------------------------------------
@@ -341,7 +380,14 @@ impl App {
         let Some(i) = self.machines.iter().position(|m| m.run == run && m.handle.is_some()) else { return };
         let m = &mut self.machines[i];
         match news {
+            News::Media(x) => m.media = Some(x),
             News::State(s) => {
+                // The steps of a start from an image are kept on its screen.
+                if let State::Busy(step) = &s
+                    && m.booting
+                {
+                    m.steps.push((console::clock(), step.clone()));
+                }
                 // A login that is refused now would be refused there too, again
                 // and again.
                 if matches!(s, State::Stopped(_))
@@ -376,6 +422,9 @@ impl App {
                 m.missing.push((what, why));
             }
             News::Result(r) => {
+                if std::mem::take(&mut m.booting) {
+                    m.steps.push((console::clock(), r.clone().unwrap_or_else(|e| format!("FAILED: {e}"))));
+                }
                 let (kind, text) = match &r {
                     Ok(t) => (Kind::Good, t.clone()),
                     Err(t) => (Kind::Bad, t.clone()),
@@ -399,9 +448,135 @@ impl App {
             h.stop();
             self.closing.push(h);
         }
+        // An attached image must survive this: the machine may read it.
+        let keep = (m.image.take(), m.second.take(), m.media.take(), std::mem::take(&mut m.steps));
         *m = Machine { run, state: Some(State::Searching), ..Machine::new(m.target.clone()) };
+        (m.image, m.second, m.media, m.steps) = keep;
         let news = move |n| drop(tx.send(Msg::News(run, n)));
         m.handle = Some(machine::start(m.target.clone(), self.options.tools.clone(), self.options.settings.clone(), news));
+    }
+
+    // ----- boot media ---------------------------------------------------------
+
+    /// Open the file chooser in this folder.
+    fn browse(&mut self, dir: PathBuf, second: bool) {
+        let mut list: Vec<(String, bool)> = match std::fs::read_dir(&dir) {
+            Ok(d) => d
+                .flatten()
+                .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path().is_dir())))
+                .filter(|(n, is_dir)| !n.starts_with('.') && (*is_dir || [".iso", ".img", ".ima", ".flp"].iter().any(|x| n.to_lowercase().ends_with(x))))
+                .collect(),
+            Err(e) => return self.say(Kind::Bad, format!("{}: {e}", dir.display())),
+        };
+        // Folders first, then by name.
+        list.sort_by_key(|(n, is_dir)| (!is_dir, n.to_lowercase()));
+        list.insert(0, ("..".into(), true));
+        self.mode = Mode::Files { dir, list, at: 0, second };
+    }
+
+    fn key_files(&mut self, code: KeyCode, dir: PathBuf, list: Vec<(String, bool)>, at: usize, second: bool) {
+        let page = 10;
+        let last = list.len() - 1;
+        let at = match code {
+            KeyCode::Esc => return,
+            KeyCode::Backspace | KeyCode::Left => return self.browse(dir.parent().unwrap_or(&dir).to_path_buf(), second),
+            KeyCode::Enter => {
+                return match &list[at] {
+                    (n, _) if n == ".." => self.browse(dir.parent().unwrap_or(&dir).to_path_buf(), second),
+                    (n, true) => self.browse(dir.join(n), second),
+                    (n, false) => self.choose(&dir.join(n), second),
+                };
+            }
+            KeyCode::Up => at.saturating_sub(1),
+            KeyCode::Down => (at + 1).min(last),
+            KeyCode::PageUp => at.saturating_sub(page),
+            KeyCode::PageDown => (at + page).min(last),
+            // To the next name with this first letter.
+            KeyCode::Char(c) => (1..=list.len()).map(|i| (at + i) % list.len()).find(|i| list[*i].0.to_lowercase().starts_with(c.to_ascii_lowercase())).unwrap_or(at),
+            _ => at,
+        };
+        self.mode = Mode::Files { dir, list, at, second };
+    }
+
+    /// Take a file for the CD or for the second drive.
+    fn choose(&mut self, path: &Path, second: bool) {
+        let Some(i) = self.current else { return };
+        match media::check(path) {
+            Ok(image) => {
+                self.last_dir = image.path.parent().unwrap_or(Path::new("/")).to_path_buf();
+                self.mode = Mode::Normal;
+                if second { self.machines[i].second = Some(image.path) } else { self.machines[i].image = Some(image) }
+            }
+            Err(e) => self.say(Kind::Bad, e),
+        }
+    }
+
+    /// Ask before a start from the image.
+    fn ask_image(&mut self) {
+        let Some(m) = self.machine() else { return };
+        let Some(image) = &m.image else { return self.browse(self.last_dir.clone(), false) };
+        if m.media.is_some() {
+            return self.say(Kind::Warn, "an image is attached already. Detach it first (x)");
+        }
+        if !matches!(m.state, Some(State::Ready)) {
+            return self.say(Kind::Warn, "the machine is not ready, nothing was sent");
+        }
+        if !m.can_boot(BootDevice::AttachedImage) || m.features.as_ref().is_some_and(|f| f.ider == Some(false)) {
+            return self.say(Kind::Warn, "boot media (IDE-R) is not supported, or turned off in AMT");
+        }
+        if !self.unlocked {
+            return self.say(Kind::Warn, "locked: press u to unlock changes");
+        }
+        let name = &m.target.name;
+        let file = image.path.file_name().unwrap_or_default().to_string_lossy();
+        let mut text = vec![(format!("Start {name} ({}) from {file}?", m.address.as_deref().unwrap_or("?")), Kind::Head)];
+        if !matches!(m.power, Some((Power::Off, _))) {
+            text.push((format!("{name} is not off. It will be powered off hard, the running system is not shut down cleanly."), Kind::Warn));
+        }
+        if !image.bios && !image.uefi {
+            text.push(("No start record was found in this file. The machine may not be able to start from it.".into(), Kind::Warn));
+        }
+        text.push(("The image stays attached until you detach it. Most installers read it to the end, so keep this program running.".into(), Kind::Normal));
+        self.mode = Mode::Ask { title: format!("CONFIRM: {name}"), text, yes: "[ Run (y) ]", then: Do::Image };
+    }
+
+    /// Detach at once if the machine is off, and ask otherwise.
+    fn ask_detach(&mut self) {
+        let Some(m) = self.machine().filter(|m| m.media.is_some()) else { return };
+        if matches!(m.power, Some((Power::Off, _))) && matches!(m.state, Some(State::Ready)) {
+            return self.yes(Do::Detach);
+        }
+        let text = vec![
+            (format!("Detach the image from {}?", m.target.name), Kind::Head),
+            ("The machine is not known to be off and may still read it. Without it, the system can hang, and then AMT may not be reachable until someone is at the machine.".into(), Kind::Warn),
+        ];
+        self.mode = Mode::Ask { title: "DETACH".into(), text, yes: "[ Detach anyway (y) ]", then: Do::Detach };
+    }
+
+    /// Keys of the Media screen. `false` leaves a key to the other screens.
+    fn key_media(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Enter => self.ask_image(),
+            KeyCode::Char('f') => self.browse(self.last_dir.clone(), false),
+            KeyCode::Char('n') => self.browse(self.last_dir.clone(), true),
+            KeyCode::Char('x') => self.ask_detach(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// End the program. An image that is in use needs a yes first.
+    fn ask_quit(&mut self) {
+        let used: Vec<&str> = self.machines.iter().filter(|m| m.media.is_some() && !matches!(m.power, Some((Power::Off, _)))).map(|m| m.target.name.as_str()).collect();
+        if used.is_empty() {
+            self.quit = true;
+            return;
+        }
+        let text = vec![
+            (format!("An image is attached to {}.", used.join(", ")), Kind::Head),
+            ("Quitting detaches it. A system that still reads it can hang.".into(), Kind::Warn),
+        ];
+        self.mode = Mode::Ask { title: "QUIT".into(), text, yes: "[ Quit anyway (y) ]", then: Do::Quit };
     }
 
     // ----- console ------------------------------------------------------------
@@ -816,6 +991,9 @@ impl App {
         if action != PowerAction::On {
             text.push(("The running system is not shut down cleanly.".into(), Kind::Warn));
         }
+        if matches!(action, PowerAction::Off | PowerAction::Cycle) && m.media.is_some() {
+            text.push(("The attached image is detached. To start from it again, use the Media screen.".into(), Kind::Warn));
+        }
         // A machine that is turned off does not start, so no device then.
         let boot = if action == PowerAction::Off { BootDevice::Normal } else { boot };
         if boot != BootDevice::Normal {
@@ -840,11 +1018,29 @@ impl App {
                 // fine, and there the console should miss nothing.
                 if matches!(action, PowerAction::Off | PowerAction::Cycle) {
                     self.machines[i].console.iter().for_each(|c| c.pause(true));
+                    self.machines[i].media.iter().for_each(|m| m.detach());
                 }
                 self.send(i, Command::Power { action, boot, asked: Instant::now() });
             }
             Do::Save(draft) => self.save(draft),
             Do::Remove(name) => self.remove(&name),
+            Do::Quit => self.quit = true,
+            Do::Detach => {
+                if let Some(m) = self.machine().and_then(|m| m.media.as_ref()) {
+                    m.detach();
+                    self.say(Kind::Normal, "detaching the image ...");
+                }
+            }
+            Do::Image => {
+                let Some(i) = self.current else { return };
+                let m = &mut self.machines[i];
+                let Some(image) = m.image.clone() else { return };
+                m.console.iter().for_each(|c| c.pause(true));
+                (m.booting, m.steps) = (true, vec![]);
+                let second = m.second.clone();
+                self.say(Kind::Normal, format!("{}: starting from the image ...", self.machines[i].target.name));
+                self.send(i, Command::Image { image, second, asked: Instant::now() });
+            }
         }
     }
 
@@ -861,7 +1057,7 @@ impl App {
     fn length(&self) -> usize {
         match self.screen {
             Screen::Machines => self.machines.len(),
-            Screen::Info | Screen::Console => 0,
+            Screen::Info | Screen::Console | Screen::Media => 0,
             Screen::Events => self.events().len(),
         }
     }
@@ -885,7 +1081,8 @@ impl App {
         }
         if mods.contains(KeyModifiers::CONTROL) {
             if code == KeyCode::Char('c') {
-                self.quit = true;
+                // The second time is a yes.
+                if matches!(self.mode, Mode::Ask { then: Do::Quit, .. }) { self.quit = true } else { self.ask_quit() }
             }
             return;
         }
@@ -918,6 +1115,7 @@ impl App {
                     self.mode = Mode::Scan(text);
                 }
             },
+            Mode::Files { dir, list, at, second } => self.key_files(code, dir, list, at, second),
             Mode::Found { network, list, at } => {
                 let at = match code {
                     KeyCode::Esc => return,
@@ -988,12 +1186,12 @@ impl App {
                 _ => {}
             }
         }
-        if self.screen == Screen::Console && self.key_console(code) {
+        if self.screen == Screen::Console && self.key_console(code) || self.screen == Screen::Media && self.key_media(code) {
             return;
         }
         let page = self.rows.saturating_sub(1).max(1) as isize;
         match code {
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.ask_quit(),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('u') => self.toggle_lock(),
             KeyCode::Char('p') => self.open_power(),
@@ -1002,6 +1200,7 @@ impl App {
             KeyCode::Char('m') => self.open(Screen::Machines),
             KeyCode::Char('i') => self.open(Screen::Info),
             KeyCode::Char('v') => self.open(Screen::Events),
+            KeyCode::Char('b') => self.open(Screen::Media),
             KeyCode::Char('o') => {
                 self.open(Screen::Console);
                 self.open_console();
@@ -1045,6 +1244,9 @@ impl App {
             (KeyCode::Char('E'), Some(i)) => self.mode = Mode::Form(App::form_for(Some(&self.machines[i].target))),
             (KeyCode::Char('x') | KeyCode::Delete, Some(i)) => {
                 let name = self.machines[i].target.name.clone();
+                if self.machines[i].media.is_some() {
+                    return self.say(Kind::Warn, format!("an image is attached to {name}. Detach it first (Media screen)"));
+                }
                 let text = vec![(format!("Remove {name} from the list?"), Kind::Head), ("Nothing on the machine is changed.".into(), Kind::Normal)];
                 self.mode = Mode::Ask { title: "REMOVE".into(), text, yes: "[ Remove (y) ]", then: Do::Remove(name) };
             }
@@ -1066,6 +1268,11 @@ impl App {
         match &mut self.mode {
             Mode::Form(f) => f.text[f.at].0.push_str(&clean),
             Mode::Scan(s) => s.push_str(&clean),
+            // A path that was copied somewhere else.
+            Mode::Files { second, .. } => {
+                let second = *second;
+                self.choose(Path::new(&hosts::expand_home(&clean)), second);
+            }
             Mode::Normal if self.filtering => self.filter.push_str(&clean),
             _ => {}
         }
@@ -1117,7 +1324,8 @@ impl App {
             Hit::Item(i) => match &mut self.mode {
                 Mode::Form(f) => f.at = i,
                 Mode::Found { at, .. } if *at != i => *at = i,
-                Mode::Found { .. } => self.key(KeyCode::Enter, KeyModifiers::NONE),
+                Mode::Files { at, .. } if *at != i => *at = i,
+                Mode::Found { .. } | Mode::Files { .. } => self.key(KeyCode::Enter, KeyModifiers::NONE),
                 Mode::Power { boot, .. } => {
                     let boot = *boot;
                     self.mode = Mode::Power { at: i, boot };

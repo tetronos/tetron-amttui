@@ -12,6 +12,8 @@
 //! - `amt`: what a machine is, says and can be told, built from those above
 //! - `machine`: one background worker for each machine in use
 //! - `console`: the text console of a machine, serial over LAN
+//! - `media`: an image file as the CD of a machine, and starting from it
+//! - `session`: what the console and boot media have in common
 //! - `audit`: the record of every change
 //! - `proc`: starts every outside program, with a time limit
 
@@ -22,6 +24,8 @@ pub mod discover;
 pub mod hosts;
 pub mod inventory;
 pub mod machine;
+pub mod media;
 pub mod meshcmd;
 pub mod proc;
+pub mod session;
 pub mod wsman;
