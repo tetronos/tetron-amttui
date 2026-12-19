@@ -73,7 +73,7 @@
 <header class="wrap">
   <span class="beta">Early development</span>
   <h1>Your vPro machines, in the <em>terminal</em>.</h1>
-  <p class="lede">Many business PCs, laptops and NUCs have Intel AMT, a small computer inside that answers on the network even when the machine is off or its system is broken. tetron-amttui uses it to show the text console, switch the power, read the event log and start the machine from an ISO. For system administrators. Part of the tetron suite; works without tetron.</p>
+  <p class="lede">Many business PCs, laptops and NUCs have Intel AMT, a small computer inside that answers on the network even when the machine is off or its system is broken. tetron-amttui uses it to show the text console, switch the power, see its real screen, read the event log and start the machine from an ISO. Use it by mouse or keyboard, also over SSH. For system administrators. Part of the tetron suite; works without tetron.</p>
   <a class="btn" href="#install">Install</a><a class="btn ghost" href="howto.html">Read the howto</a><a class="btn ghost" href="https://github.com/tetronos/tetron-amttui">tetron-amttui on GitHub</a>
   <figure class="shot"><img src="images/info.png" alt="Info screen: power state, AMT version, model, BIOS, CPU, memory, disk and last events of a machine" width="1440" height="816" loading="lazy"><figcaption>Info screen: what the machine is, and what it did last. Example data.</figcaption></figure>
 </header>
@@ -84,8 +84,8 @@
 <div class="card"><h3>Console over the network</h3><p>Boot menu, kernel messages and login over Serial-over-LAN. It opens again by itself after a restart.</p></div>
 <div class="card"><h3>Power</h3><p>On, off, cycle and reset. The next start can go once to the network, the disk or the BIOS setup.</p></div>
 <div class="card"><h3>Start from an ISO</h3><p>Attach an image from your computer as a virtual CD and start the machine from it. Nobody has to plug in a USB stick.</p></div>
+<div class="card"><h3>The real screen</h3><p>One key opens the screen of the machine in a browser, with MeshCommander: for your tetron network or the local one. Also without a monitor.</p></div>
 <div class="card"><h3>Finds machines</h3><p>Scans your network for Intel AMT, and looks for a machine again when its address changes.</p></div>
-<div class="card"><h3>Mouse or keyboard</h3><p>Click anything, or never touch the mouse. Works over SSH.</p></div>
 <div class="card"><h3>Careful by default</h3><p>Starts read-only, asks before every change and keeps an audit log. The password only goes to a machine with the certificate you accepted.</p></div>
 </div>
 </div></section>
@@ -100,6 +100,10 @@
 <figure class="shot"><img src="images/media.png" alt="Media screen with a chosen ISO image, its size, and the time to read all of it" width="1440" height="816" loading="lazy"><figcaption>Media screen: the image, how the machine can start from it, and how long reading all of it would take.</figcaption></figure>
 <p>This virtual CD is slow, about 400 KB/s, so big images are not practical. <a href="https://github.com/tetronos/tetron-netboot">tetron-netboot</a> makes a small ISO out of a big one and sends the rest over HTTP. Together they can <a href="howto.html#unattended">install TetronOS with nobody at the machine</a>.</p>
 </div></section>
+<section><div class="wrap shot-block">
+<h2>See the screen from anywhere</h2>
+<p>Press <code>w</code>, and tetron-amttui starts MeshCommander, a web page with the live screen, keyboard and mouse of the machine. You choose who can open it: the members of one of your <a href="https://tetronos.github.io/tetron/">tetron</a> networks, wherever they are and encrypted on the way, or the local network. In TetronOS it opens in <a href="https://tetronos.github.io/tetron-ladybird/">tetron-ladybird</a>, right in the terminal. <a href="howto.html#screen">More in the howto</a>.</p>
+</div></section>
 <section id="related"><div class="wrap">
 <h2>Servers with a BMC? Use tetron-bmctui</h2>
 <p>tetron-amttui is for PCs, laptops and NUCs with Intel AMT (vPro). Servers usually have another kind of management computer, a BMC. Its sister tool <a href="https://tetronos.github.io/tetron-bmctui/">tetron-bmctui</a> gives system administrators the same for those: serial console, power, sensors and event log over IPMI, with a similar screen and keys.</p>
@@ -111,13 +115,11 @@
 <pre>sudo curl -fsSLo /usr/share/keyrings/tetronos-archive-keyring.gpg https://tetronos.github.io/apt/tetronos-archive-keyring.gpg
 sudo curl -fsSLo /etc/apt/sources.list.d/tetronos.sources https://tetronos.github.io/apt/tetronos.sources
 sudo apt update &amp;&amp; sudo apt install tetron-amttui</pre>
-<p>It also needs <code>meshcmd</code>, the program that makes the connections. It is a separate download (x86-64):</p>
-<pre>curl -fL -o meshcmd 'https://alt.meshcentral.com/meshagents?meshcmd=6'
-sudo install -m 755 meshcmd /usr/local/bin/</pre>
-<p>Binaries for x86_64 and aarch64 Linux are on the <a href="https://github.com/tetronos/tetron-amttui/releases">releases page</a>. To build it from source, see the <a href="howto.html#software">howto</a>.</p>
+<p>That is all. The package contains <code>meshcmd</code> of the <a href="https://github.com/Ylianst/MeshCentral">MeshCentral</a> project, which makes the connections.</p>
+<p>Binaries for x86_64 and aarch64 Linux are on the <a href="https://github.com/tetronos/tetron-amttui/releases">releases page</a>. They offer to download <code>meshcmd</code> at the first start. To build it from source, see the <a href="howto.html#software">howto</a>.</p>
 <p>Press <code>s</code> to scan your network, or <code>a</code> to add a machine. AMT must be set up on the machine first: the <a href="howto.html">howto</a> starts there and explains every step, also with plain Linux tools.</p>
 </div></section>
-<section><div class="wrap"><div class="card"><h3>Early development</h3><p>Tested on hardware with one machine, an Intel NUC 13 Pro with AMT 16.1. It has no remote screen (KVM) and can not enter a user consent code. Images of 2 GiB or more do not work with meshcmd and are refused. Keep AMT on a private network.</p></div></div></section>
+<section><div class="wrap"><div class="card"><h3>Early development</h3><p>Tested on hardware with one machine, an Intel NUC 13 Pro with AMT 16.1. It can not enter a user consent code. Images of 2 GiB or more do not work with meshcmd and are refused. Keep AMT on a private network.</p></div></div></section>
 </main>
 <footer><div class="wrap">Open source under the <a href="https://github.com/tetronos/tetron-amttui/blob/main/LICENSE">MPL-2.0</a> license. <a href="https://github.com/tetronos/tetron-amttui/issues">Report a problem</a>. Back to <a href="https://tetronos.github.io/">tetronos</a>. Intel, vPro and Intel AMT are trademarks of Intel Corporation; this project is not affiliated with Intel.</div></footer>
 <script>

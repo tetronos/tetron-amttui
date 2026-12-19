@@ -16,6 +16,8 @@ Early version. Tested with one machine, an Intel NUC 13 Pro (AMT 16.1).
 | Media | start the machine from an ISO (IDE-R) |
 | Events | the AMT event log, with a filter |
 
+Screen: `w` starts MeshCommander and opens the real screen of the machine (KVM) in a browser, for one of your [tetron](https://tetronos.github.io/tetron/) networks or the local network. Without a monitor, the program can switch a graphics output on over SSH.
+
 Power: on, off, cycle, reset, and once from network, disk or BIOS setup.
 
 - It starts read-only. `u` unlocks changes, and every change asks first.
@@ -25,11 +27,11 @@ Power: on, off, cycle, reset, and once from network, disk or BIOS setup.
 
 ## Install
 
-With the [tetronos apt repository](https://tetronos.github.io/apt/): `sudo apt install tetron-amttui`. Binaries are on the [releases page](https://github.com/tetronos/tetron-amttui/releases). [`meshcmd`](https://tetronos.github.io/tetron-amttui/howto.html#software) is a separate download.
+With the [tetronos apt repository](https://tetronos.github.io/apt/): `sudo apt install tetron-amttui`. Binaries are on the [releases page](https://github.com/tetronos/tetron-amttui/releases). The package contains `meshcmd`. The binaries offer to download it at the first start, with a fixed checksum.
 
 ## Build and run
 
-Needs Rust, `curl`, `openssl` and `meshcmd` 1.2.5 in the `PATH` (or `--meshcmd FILE`).
+Needs Rust, `curl` and `openssl`. `meshcmd` 1.2.5 is downloaded at the first start if you agree, or give its place with `--meshcmd FILE`.
 
 ```
 cargo build --release
@@ -44,7 +46,8 @@ AMT must be activated and have a password. The list of machines is `~/.config/te
 
 - `meshcmd` can not serve images of 2 GiB or more, so they are refused. [tetron-netboot](https://github.com/tetronos/tetron-netboot) makes a small image that gets the rest over HTTP.
 - IDE-R is slow, about 400 KB/s.
-- No remote screen (KVM), and no entry of a user consent code.
+- No entry of a user consent code.
+- The remote screen (KVM) is shown by MeshCommander in a browser, not in the program itself.
 
 ## Tests
 

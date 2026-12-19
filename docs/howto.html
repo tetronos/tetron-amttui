@@ -101,7 +101,7 @@ sudo meshcmd AmtVersions    # the line Sku names the product</pre>
 <li>In the BIOS setup, look for <i>Intel AMT</i>, <i>Manageability</i> or <i>vPro</i>, often below <i>Advanced</i> or <i>Security</i>, and enable it.</li>
 <li>Open MEBx. Often that is Ctrl-P during the start, or an entry in the boot menu or the BIOS setup.</li>
 <li>Log in. The password of a machine that was never set up is <code>admin</code>, and a new one is asked for at once. It needs at least 8 characters, with a capital letter, a small letter, a digit and a special character.</li>
-<li>Enable the manageability feature, and the redirection functions: <b>SOL</b> (the console) and <b>Storage Redirection</b>, also called IDE-R or USB-R (the virtual CD).</li>
+<li>Enable the manageability feature, and the redirection functions: <b>SOL</b> (the console), <b>Storage Redirection</b>, also called IDE-R or USB-R (the virtual CD), and <b>KVM</b> (the screen).</li>
 <li>Set <b>User Consent</b> to <i>None</i> if nobody will be at the machine. tetron-amttui can not enter a consent code.</li>
 <li>Keep DHCP for the network, then choose <b>Activate Network Access</b>, and leave the menu.</li>
 </ol>
@@ -114,18 +114,6 @@ sudo meshcmd AmtVersions    # the line Sku names the product</pre>
 <pre># Debian, Ubuntu, Mint
 sudo apt update &amp;&amp; sudo apt install curl openssl git xorriso</pre>
 <p><code>xorriso</code> is only needed to change or make an ISO.</p>
-<h3>meshcmd</h3>
-<p>tetron-amttui does not speak the AMT protocols for console and CD itself. It uses <code>meshcmd</code>, a command line program of the <a href="https://github.com/Ylianst/MeshCentral">MeshCentral</a> project (Apache-2.0). Distributions do not package it. Download it from the public server of the project:</p>
-<pre>curl -fL -o meshcmd 'https://alt.meshcentral.com/meshagents?meshcmd=6'
-file meshcmd                                  # must say: ELF 64-bit LSB executable, x86-64
-sha256sum meshcmd                             # write it down
-sudo install -m 755 meshcmd /usr/local/bin/
-meshcmd                                       # prints its version and its actions</pre>
-<ul>
-<li><code>-f</code> makes curl fail on an error page instead of saving it as a program, <code>-L</code> follows redirects. Keep the quotes, because <code>?</code> is special in some shells.</li>
-<li><code>6</code> means Linux on x86-64. <code>26</code> is Linux on ARM64.</li>
-<li>No checksum or signature is published for this file, so HTTPS is the only protection. tetron-amttui was tested with version 1.2.5, SHA-256 <code>e2020878557cd6e6663c1681ac7d1bf7b424c946c664f966da6df2bd78551eed</code>, and tells you when it finds another file.</li>
-</ul>
 <h3>tetron-amttui</h3>
 <p>On Debian and Ubuntu, from the <a href="https://tetronos.github.io/apt/">tetronos apt repository</a>. <code>tetron-netboot</code> is for big images and remote installs (sections 10 and 11):</p>
 <pre>sudo curl -fsSLo /usr/share/keyrings/tetronos-archive-keyring.gpg https://tetronos.github.io/apt/tetronos-archive-keyring.gpg
@@ -133,14 +121,26 @@ sudo curl -fsSLo /etc/apt/sources.list.d/tetronos.sources https://tetronos.githu
 sudo apt update
 sudo apt install tetron-amttui tetron-netboot
 tetron-amttui --version</pre>
-<p>The first two lines are needed once: the key that signs the packages, and the address of the repository. Binaries for other distributions are on the <a href="https://github.com/tetronos/tetron-amttui/releases">releases page</a>.</p>
+<p>The package contains <code>meshcmd</code>, so there is nothing more to install. The first two lines are needed once: the key that signs the packages, and the address of the repository. Binaries for other distributions are on the <a href="https://github.com/tetronos/tetron-amttui/releases">releases page</a>. They offer to download <code>meshcmd</code> at the first start, and check its checksum.</p>
 <p>Or build it from source with Rust 1.91 or newer, for example from <a href="https://rustup.rs/">rustup.rs</a>:</p>
 <pre>git clone https://github.com/tetronos/tetron-amttui
 cd tetron-amttui
 cargo build --release
 sudo install -m 755 target/release/tetron-amttui /usr/local/bin/
 tetron-amttui --version</pre>
-<p>If <code>meshcmd</code> is not in the <code>PATH</code>, give its place with <code>--meshcmd FILE</code>.</p>
+<h3>meshcmd, for the commands in this howto</h3>
+<p>tetron-amttui does not speak the AMT protocols for console and CD itself. It uses <code>meshcmd</code>, a command line program of the <a href="https://github.com/Ylianst/MeshCentral">MeshCentral</a> project (Apache-2.0). Some sections also use it by hand. The package puts it here, and this makes it available as a command:</p>
+<pre>sudo ln -s /usr/lib/tetron-amttui/meshcmd /usr/local/bin/meshcmd
+meshcmd                                       # prints its version and its actions</pre>
+<p>On the managed machine, or without the package, download it from the public server of the project:</p>
+<pre>curl -fL -o meshcmd 'https://alt.meshcentral.com/meshagents?meshcmd=6'
+sha256sum meshcmd                             # write it down
+sudo install -m 755 meshcmd /usr/local/bin/</pre>
+<ul>
+<li><code>-f</code> makes curl fail on an error page instead of saving it as a program, <code>-L</code> follows redirects. Keep the quotes, because <code>?</code> is special in some shells.</li>
+<li><code>6</code> means Linux on x86-64. <code>26</code> is Linux on ARM64.</li>
+<li>No checksum or signature is published for this file, so HTTPS is the only protection. tetron-amttui was tested with version 1.2.5, SHA-256 <code>e2020878557cd6e6663c1681ac7d1bf7b424c946c664f966da6df2bd78551eed</code>, and tells you when it finds another file.</li>
+</ul>
 </div></section>
 <section id="probe"><div class="wrap">
 <h2>4. Check that AMT answers</h2>
@@ -302,17 +302,30 @@ tetronos-install/scripts/tetronos-install-remote --iso TETRONOS.iso --config ins
 </div></section>
 <section id="screen"><div class="wrap">
 <h2>12. See the screen, also without a monitor</h2>
-<p>AMT can also show the real screen of the machine and take keys and mouse (KVM). tetron-amttui does not draw it, but <code>meshcmd</code> contains MeshCommander, a web page that does. On your computer:</p>
+<p>AMT can also show the real screen of the machine and take keys and mouse (KVM). tetron-amttui does not draw it, but starts MeshCommander, a web page that does. Connect to the machine and press <code>w</code>, or click <code>[ Screen ]</code>:</p>
+<ol>
+<li>Choose who may open the page: the members of one of your <a href="https://tetronos.github.io/tetron/">tetron</a> networks, from anywhere and encrypted on the way, or every computer in the local network. Only that address answers.</li>
+<li>It shows the address for this machine. <code>g</code> opens it in the browser of your desktop, <code>l</code> in <a href="https://tetronos.github.io/tetron-ladybird/">tetron-ladybird</a>. Or open it on another computer.</li>
+<li>Type the AMT password there, and the screen appears.</li>
+<li><code>x</code> stops it. It also ends with tetron-amttui.</li>
+</ol>
+<ul>
+<li>The page has no login of its own, so everybody in the chosen network can open it. They still need the AMT password.</li>
+<li>The read-only lock of tetron-amttui does not apply in MeshCommander.</li>
+<li>tetron-ladybird shows the screen only in a terminal with pictures (VTium, kitty, Ghostty, WezTerm).</li>
+</ul>
+<h3>By hand</h3>
 <pre>meshcmd MeshCommander --localport 3100</pre>
-<p>If <code>meshcmd</code> came with the <code>tetron-amttui</code> package, its place is <code>/usr/lib/tetron-amttui/meshcmd</code>. Leave it running and open this address in a browser. It asks for the AMT password and then goes to the screen:</p>
+<p>Leave it running and open this address in a browser:</p>
 <pre>http://127.0.0.1:3100/?host=AMT_HOST&amp;user=admin&amp;tls=1&amp;kvm=1</pre>
 <ul>
-<li>The page has no login of its own, and every computer that reaches yours can open it. Stop it with Ctrl-C when you are done.</li>
-<li>From another computer, use the address of yours instead of 127.0.0.1. The page is not encrypted, so use a VPN such as <a href="https://tetronos.github.io/tetron/">tetron</a> for that.</li>
-<li>In a terminal, <a href="https://tetronos.github.io/tetron-ladybird/">tetron-ladybird</a> shows it too, if the terminal can show pictures (VTium, kitty, Ghostty, WezTerm).</li>
+<li>Started like this, it listens on all addresses, and every computer that reaches yours can open it. Stop it with Ctrl-C when you are done.</li>
+<li>From another computer, use the address of yours instead of 127.0.0.1.</li>
 </ul>
 <h3>The screen is black: no monitor</h3>
-<p>Without a monitor the graphics chip switches its outputs off, and AMT has nothing to show. Linux can be told to switch one on anyway. This is done on the managed machine, for example over SSH. First look at the outputs:</p>
+<p>Without a monitor the graphics chip switches its outputs off, and AMT has nothing to show. Linux can be told to switch one on anyway.</p>
+<p>tetron-amttui does it for you over SSH: unlock with <code>u</code>, press <code>w</code> for the page and then <code>n</code>, or click <code>[ No monitor ]</code>. Enter the SSH login of a user who may use <code>sudo</code>, and choose until the next restart, always, or undo. It shows all commands and asks before it runs them. An output with a real monitor is left alone.</p>
+<p>By hand, on the managed machine, first look at the outputs:</p>
 <pre>for c in /sys/class/drm/card*-*; do echo "${c##*/} $(cat $c/status)"; done
 # card0-DP-1 disconnected
 # card0-HDMI-A-1 disconnected</pre>
@@ -384,12 +397,12 @@ rm -r "$d"</pre>
 </div></section>
 <section id="trouble"><div class="wrap">
 <h2>16. Troubleshooting</h2>
-<div class="tablewrap"><table><tr><th>Problem</th><th>What to do</th></tr><tr><td>AMT does not answer</td><td>Check cable and power. Wait a minute after a restart. Scan again with <code>s</code>, its address may have changed. Laptops often have AMT only on the cable, not on Wi-Fi</td></tr><tr><td>It does not answer from the machine itself</td><td>Normal. Use another computer</td></tr><tr><td><code>unsafe legacy renegotiation disabled</code></td><td>See the certificate part of section 4</td></tr><tr><td>Certificate is not the saved one</td><td>Another machine has this address now, or AMT was set up again</td></tr><tr><td>Console stays empty</td><td>Press Enter after turning typing on. Check the port name and <code>console=</code> from section 7. The system may write only to the screen</td></tr><tr><td>No boot menu on the console</td><td>Choose "normal, boot menu on console" in the power menu, and check the I/O address in GRUB</td></tr><tr><td>Console is busy</td><td>Another program has it open. Only one is possible</td></tr><tr><td>Remote screen is black</td><td>No monitor is connected. See <a href="#screen">section 12</a></td></tr><tr><td>Power change is refused</td><td>Close the console and the virtual CD, wait a minute, try again</td></tr><tr><td>Machine ignores the ISO</td><td>Is the read counter at 0 MB? Check that storage redirection is on in MEBx and the image is smaller than 2 GiB</td></tr><tr><td>Network of the machine is slow</td><td>An open AMT session can lower the link to 10 Mbps. Close the console and the CD, then restart the link: <code>sudo ip link set IFACE down; sleep 3; sudo ip link set IFACE up</code>. Do this at the machine or in one line, because it cuts your SSH connection</td></tr><tr><td>Note that meshcmd was not tested</td><td>Another version than 1.2.5. It may work, only nobody tried</td></tr></table></div>
+<div class="tablewrap"><table><tr><th>Problem</th><th>What to do</th></tr><tr><td>AMT does not answer</td><td>Check cable and power. Wait a minute after a restart. Scan again with <code>s</code>, its address may have changed. Laptops often have AMT only on the cable, not on Wi-Fi</td></tr><tr><td>It does not answer from the machine itself</td><td>Normal. Use another computer</td></tr><tr><td><code>unsafe legacy renegotiation disabled</code></td><td>See the certificate part of section 4</td></tr><tr><td>Certificate is not the saved one</td><td>Another machine has this address now, or AMT was set up again</td></tr><tr><td>Console stays empty</td><td>Press Enter after turning typing on. Check the port name and <code>console=</code> from section 7. The system may write only to the screen</td></tr><tr><td>No boot menu on the console</td><td>Choose "normal, boot menu on console" in the power menu, and check the I/O address in GRUB</td></tr><tr><td>Console is busy</td><td>Another program has it open. Only one is possible</td></tr><tr><td>Remote screen is black</td><td>No monitor is connected. Press <code>n</code> in the page dialog, see <a href="#screen">section 12</a></td></tr><tr><td>Power change is refused</td><td>Close the console and the virtual CD, wait a minute, try again</td></tr><tr><td>Machine ignores the ISO</td><td>Is the read counter at 0 MB? Check that storage redirection is on in MEBx and the image is smaller than 2 GiB</td></tr><tr><td>Network of the machine is slow</td><td>An open AMT session can lower the link to 10 Mbps. Close the console and the CD, then restart the link: <code>sudo ip link set IFACE down; sleep 3; sudo ip link set IFACE up</code>. Do this at the machine or in one line, because it cuts your SSH connection</td></tr><tr><td>Note that meshcmd was not tested</td><td>Another version than 1.2.5. It may work, only nobody tried</td></tr></table></div>
 <p>Nothing helps? <a href="https://github.com/tetronos/tetron-amttui/issues">Open an issue</a> with the AMT version and the model. Remove passwords, addresses and serial numbers first.</p>
 </div></section>
 <section id="reference"><div class="wrap">
 <h2>17. Reference</h2>
-<div class="tablewrap"><table><tr><th>Key</th><th>Action</th></tr><tr><td><code>Enter</code>, <code>1</code> to <code>9</code></td><td>connect to a machine</td></tr><tr><td><code>m i o b v</code></td><td>Machines, Info, Console, Media, Events</td></tr><tr><td><code>p</code></td><td>power menu</td></tr><tr><td><code>u</code></td><td>unlock or lock changes</td></tr><tr><td><code>r</code></td><td>read everything again</td></tr><tr><td><code>c</code></td><td>certificate</td></tr><tr><td><code>a E x</code></td><td>add, edit, remove a machine</td></tr><tr><td><code>s</code></td><td>scan a network</td></tr><tr><td><code>/</code> and <code>e</code></td><td>filter and export</td></tr><tr><td><code>D</code></td><td>disconnect</td></tr><tr><td><code>?</code> and <code>q</code></td><td>help and quit</td></tr></table></div><div class="tablewrap"><table><tr><th>Option</th><th>Meaning</th></tr><tr><td><code>--hosts FILE</code></td><td>another list of machines</td></tr><tr><td><code>--refresh SECONDS</code></td><td>how often the power state is read (default 15, 0 only on request)</td></tr><tr><td><code>--relock MINUTES</code></td><td>lock changes after this idle time (default 15, 0 never)</td></tr><tr><td><code>--console-size CxR</code></td><td>size of the console (default 100x31)</td></tr><tr><td><code>--scrollback N</code></td><td>console lines that are kept (default 50000)</td></tr><tr><td><code>--prefix CHAR</code></td><td>another command key for the console</td></tr><tr><td><code>--export-dir DIR</code></td><td>where exported screens go</td></tr><tr><td><code>--meshcmd FILE</code>, <code>--curl FILE</code></td><td>programs to use</td></tr></table></div>
+<div class="tablewrap"><table><tr><th>Key</th><th>Action</th></tr><tr><td><code>Enter</code>, <code>1</code> to <code>9</code></td><td>connect to a machine</td></tr><tr><td><code>m i o b v</code></td><td>Machines, Info, Console, Media, Events</td></tr><tr><td><code>p</code></td><td>power menu</td></tr><tr><td><code>w</code></td><td>the screen of the machine in a browser</td></tr><tr><td><code>u</code></td><td>unlock or lock changes</td></tr><tr><td><code>r</code></td><td>read everything again</td></tr><tr><td><code>c</code></td><td>certificate</td></tr><tr><td><code>a E x</code></td><td>add, edit, remove a machine</td></tr><tr><td><code>s</code></td><td>scan a network</td></tr><tr><td><code>/</code> and <code>e</code></td><td>filter and export</td></tr><tr><td><code>D</code></td><td>disconnect</td></tr><tr><td><code>?</code> and <code>q</code></td><td>help and quit</td></tr></table></div><div class="tablewrap"><table><tr><th>Option</th><th>Meaning</th></tr><tr><td><code>--hosts FILE</code></td><td>another list of machines</td></tr><tr><td><code>--refresh SECONDS</code></td><td>how often the power state is read (default 15, 0 only on request)</td></tr><tr><td><code>--relock MINUTES</code></td><td>lock changes after this idle time (default 15, 0 never)</td></tr><tr><td><code>--console-size CxR</code></td><td>size of the console (default 100x31)</td></tr><tr><td><code>--scrollback N</code></td><td>console lines that are kept (default 50000)</td></tr><tr><td><code>--prefix CHAR</code></td><td>another command key for the console</td></tr><tr><td><code>--export-dir DIR</code></td><td>where exported screens go</td></tr><tr><td><code>--web PLACE</code></td><td>who may open the page with the screen, as the first choice: <code>tetron</code> or <code>local</code></td></tr><tr><td><code>--web-port N</code></td><td>its port (default 3100, then the next free one)</td></tr><tr><td><code>--meshcmd FILE</code>, <code>--curl FILE</code></td><td>programs to use</td></tr></table></div>
 <h3>More to read</h3>
 <ul>
 <li><a href="https://software.intel.com/sites/manageability/AMT_Implementation_and_Reference_Guide/default.htm">Intel AMT Implementation and Reference Guide</a></li>
