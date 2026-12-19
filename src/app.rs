@@ -20,7 +20,7 @@ use tetron_amttui::discover::{self, Fingerprint, Found};
 use tetron_amttui::inventory::{self, Inventory};
 use tetron_amttui::machine::{self, Command, Handle, News, Settings, State};
 use tetron_amttui::output::{self, Change};
-use tetron_amttui::web::{self, Place, Spot, Web};
+use tetron_amttui::web::{self, Spot, Web};
 use tetron_amttui::{audit, hosts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,8 +238,8 @@ pub struct Options {
     pub console: console::Settings,
     /// The command key of the console, as the byte of Ctrl with a letter.
     pub prefix: u8,
-    /// Offer the local network first, also when tetron is there.
-    pub web_local: bool,
+    /// Where the page of MeshCommander is offered first.
+    pub web: web::Wish,
     pub web_port: u16,
 }
 
@@ -630,16 +630,24 @@ impl App {
         if list.is_empty() {
             return self.say(Kind::Bad, "this computer has no address that the page could be reached at");
         }
-        let at = if self.options.web_local { list.iter().position(|s| s.place == Place::Local).unwrap_or(0) } else { 0 };
-        self.mode = Mode::WebWhere { list, at };
+        let last = self.options.settings.audit_dir.as_deref().and_then(web::remembered);
+        match self.options.web.row(&list, last.as_ref()) {
+            Ok(at) => self.mode = Mode::WebWhere { list, at },
+            Err(e) => self.say(Kind::Bad, e),
+        }
     }
 
     fn start_web(&mut self, spot: Spot) {
+        let place = spot.place.clone();
         match Web::start(&self.options.tools.meshcmd, spot, self.options.web_port) {
             Ok(w) => {
                 self.record("-", &format!("MeshCommander started at {}", w.at()));
                 self.web = Some(w);
                 self.mode = Mode::WebOn;
+                // Only for comfort, so a failure is no reason to stop.
+                if let Some(d) = &self.options.settings.audit_dir {
+                    let _ = web::remember(d, &place);
+                }
             }
             Err(e) => self.say(Kind::Bad, e),
         }

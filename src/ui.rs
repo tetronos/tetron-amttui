@@ -1012,7 +1012,7 @@ mod tests {
                 export_dir: Some(dir.path().join("exports")),
                 console: console::Settings { retry: (ms(50), ms(100)), ..console::Settings::default() },
                 prefix: crate::app::DEFAULT_PREFIX,
-                web_local: true,
+                web: tetron_amttui::web::Wish::Local,
                 web_port: 3150,
             };
             let (tx, rx) = mpsc::channel();
@@ -1386,6 +1386,7 @@ mod tests {
         assert!(s.contains(&format!(":{port}/?host=192.0.2.1&user=admin&tls=0&kvm=1")) && s.contains("Open to every computer that reaches"), "{s}");
         assert!(!s.contains("s3cret"));
         assert_eq!(l.requests(), format!("web open {port}\n"));
+        assert_eq!(tetron_amttui::web::remembered(&l.dir.path().join("audit")), Some(Place::Local));
         // It goes on behind the closed dialog, and `w` shows it again.
         l.press("\x1b");
         assert!(!l.shown().contains("IN A BROWSER"));
@@ -1409,6 +1410,10 @@ mod tests {
         l.press("x");
         assert!(l.app.web.is_none() && l.shown().contains("closed for everybody"));
         assert!(std::net::TcpStream::connect(at).is_err());
+        // A network that is not there: no other one is offered instead.
+        l.app.options.web = tetron_amttui::web::Wish::Network("nowhere".into());
+        l.press("w");
+        assert!(l.shown().contains("network nowhere is not there") && !l.shown().contains("Who may"), "{}", l.shown());
         // Only tetron was asked for, and that can not be promised here.
         let spot = tetron_amttui::web::Spot { place: Place::Tetron("home".into()), ip: [127, 0, 0, 1].into() };
         l.app.mode = Mode::WebWhere { list: vec![spot], at: 0 };

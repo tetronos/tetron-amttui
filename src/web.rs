@@ -13,8 +13,9 @@
 use crate::meshcmd::{self, Tool};
 use crate::proc::{self, PrivateDir};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,67 @@ pub enum Place {
     /// Every computer in the local network.
     Local,
 }
+
+/// Which place is offered first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Wish {
+    /// The one that was chosen last, or else the first in the list.
+    #[default]
+    Last,
+    /// Any tetron network, the one that was chosen last if it is there.
+    Tetron,
+    Local,
+    /// The tetron network with this name.
+    Network(String),
+}
+
+impl Wish {
+    /// The text after `--web`.
+    pub fn parse(s: &str) -> Option<Wish> {
+        match s {
+            "" => None,
+            "tetron" => Some(Wish::Tetron),
+            "local" => Some(Wish::Local),
+            n => Some(Wish::Network(n.into())),
+        }
+    }
+
+    /// The row to start with. `Err`: the network that was asked for is not
+    /// there. Nothing else is chosen instead, because Enter would open the page
+    /// to other people then.
+    pub fn row(&self, list: &[Spot], last: Option<&Place>) -> Result<usize, String> {
+        let find = |p: &dyn Fn(&Place) -> bool| list.iter().position(|s| p(&s.place));
+        let again = |p: &Place| Some(p) == last;
+        let tetron = |p: &Place| matches!(p, Place::Tetron(_));
+        Ok(match self {
+            Wish::Last => find(&again).unwrap_or(0),
+            Wish::Tetron => find(&|p| tetron(p) && again(p)).or_else(|| find(&tetron)).unwrap_or(0),
+            Wish::Local => find(&|p| *p == Place::Local).unwrap_or(0),
+            Wish::Network(n) => find(&|p| matches!(p, Place::Tetron(x) if x == n)).ok_or_else(|| format!("the tetron network {n} is not there or not up"))?,
+        })
+    }
+}
+
+/// The place that was chosen last, in a small file. The name of a network
+/// follows `tetron`, so one that is called `local` is no problem.
+pub fn remembered(dir: &Path) -> Option<Place> {
+    let text = std::fs::read_to_string(dir.join(LAST)).ok()?;
+    match text.trim_end_matches('\n') {
+        "local" => Some(Place::Local),
+        t => Some(Place::Tetron(t.strip_prefix("tetron ").filter(|n| !n.is_empty())?.into())),
+    }
+}
+
+pub fn remember(dir: &Path, place: &Place) -> std::io::Result<()> {
+    let text = match place {
+        Place::Local => "local\n".into(),
+        Place::Tetron(n) => format!("tetron {n}\n"),
+    };
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::write(dir.join(LAST), text)
+}
+
+const LAST: &str = "last-web-place";
 
 /// A place with our own address there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +228,31 @@ mod tests {
         let spot = |ip: [u8; 4], n: &str| Spot { ip: ip.into(), place: Place::Tetron(n.into()) };
         assert_eq!(tetron_spots(json), [spot([10, 77, 0, 5], "home"), spot([10, 78, 0, 2], "work")]);
         assert!(tetron_spots("").is_empty() && tetron_spots("{\"networks\": []}").is_empty());
+    }
+
+    #[test]
+    fn the_right_place_is_offered_first() {
+        let t = |n: &str| Place::Tetron(n.into());
+        let list: Vec<Spot> = [t("home"), t("work"), Place::Local].into_iter().map(|place| Spot { place, ip: [127, 0, 0, 1].into() }).collect();
+        let row = |w: &str, last: Option<Place>| Wish::parse(w).unwrap_or_default().row(&list, last.as_ref());
+        assert_eq!([row("", None), row("", Some(t("work"))), row("", Some(Place::Local)), row("", Some(t("gone")))], [Ok(0), Ok(1), Ok(2), Ok(0)]);
+        assert_eq!([row("tetron", Some(t("work"))), row("tetron", Some(Place::Local)), row("local", Some(t("work"))), row("work", None)], [Ok(1), Ok(0), Ok(2), Ok(1)]);
+        assert!(row("wrok", Some(t("work"))).unwrap_err().contains("wrok"));
+        // Without tetron only the local network is left.
+        assert_eq!(Wish::Tetron.row(&list[2..], None), Ok(0));
+    }
+
+    #[test]
+    fn the_last_place_comes_back() {
+        let dir = PrivateDir::new().unwrap();
+        let state = dir.path().join("a/b");
+        assert_eq!(remembered(&state), None);
+        for p in [Place::Local, Place::Tetron("my net".into()), Place::Tetron("local".into())] {
+            remember(&state, &p).unwrap();
+            assert_eq!(remembered(&state), Some(p));
+        }
+        std::fs::write(state.join(LAST), "nonsense\n").unwrap();
+        assert_eq!(remembered(&state), None);
     }
 
     #[test]

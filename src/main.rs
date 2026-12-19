@@ -45,9 +45,9 @@ Options:
   --prefix CHAR       the command key of the console is Ctrl-CHAR (default ])
   --export-dir DIR    where exported screens go
                       (default ~/.local/state/tetron-amttui/exports)
-  --web PLACE         who may open the page of MeshCommander: tetron or local.
-                      It is asked each time, this is the first choice
-                      (default tetron, if it is running)
+  --web PLACE         who may open the page of MeshCommander: tetron, local, or
+                      the name of a tetron network. It is asked each time, this
+                      is the first choice (default: what was chosen last)
   --web-port N        its port (default 3100, then the next free one)
   --meshcmd FILE      the meshcmd program (default: /usr/lib/tetron-amttui,
                       then the PATH)
@@ -65,7 +65,7 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
     let mut export_dir = audit::state_dir().map(|d| d.join("exports"));
     let mut given = false;
     let (mut console, mut prefix) = (console::Settings::default(), app::DEFAULT_PREFIX);
-    let (mut web_local, mut web_port) = (false, web::PORT);
+    let (mut wish, mut web_port) = (web::Wish::default(), web::PORT);
     let mut it = std::env::args().skip(1);
     // Words without a dash, and what belongs to `boot`.
     let (mut words, mut power_off, mut second) = (vec![], false, None);
@@ -87,13 +87,7 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
             "--console-size" => (console.cols, console.rows) = parse_size(&value()?).ok_or("--console-size needs COLSxROWS, 40x10 to 500x200")?,
             "--scrollback" => console.scrollback = value()?.parse().ok().filter(|n| *n <= 200_000).ok_or("--scrollback needs a number up to 200000")?,
             "--prefix" => prefix = parse_prefix(&value()?).ok_or("--prefix needs one of a-z (not h i j m) or \\ ] ^ _")?,
-            "--web" => {
-                web_local = match value()?.as_str() {
-                    "tetron" => false,
-                    "local" => true,
-                    _ => return Err("--web needs tetron or local".into()),
-                }
-            }
+            "--web" => wish = web::Wish::parse(&value()?).ok_or("--web needs tetron, local or the name of a tetron network")?,
             "--web-port" => web_port = value()?.parse().ok().filter(|p| *p >= 1024).ok_or("--web-port needs a number from 1024 to 65535")?,
             "--relock" => relock = value()?.parse().ok().filter(|m| *m <= 100_000u64).ok_or("--relock needs a number of minutes")?,
             "--refresh" => {
@@ -120,7 +114,7 @@ fn parse_args() -> Result<(Vec<Target>, Options, Option<boot::Job>), String> {
     };
     let tools = Tools { meshcmd, curl };
     let relock = (relock > 0).then(|| Duration::from_secs(relock * 60));
-    Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix, web_local, web_port }, job))
+    Ok((machines, Options { list, tools, settings, relock, export_dir, console, prefix, web: wish, web_port }, job))
 }
 
 /// `meshcmd` is missing: offer to get it. Our Debian package brings it along,
