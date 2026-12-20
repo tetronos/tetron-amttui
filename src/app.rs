@@ -225,6 +225,8 @@ pub enum Hit {
     InputOff,
     /// Inside a dialog, but on nothing.
     Nothing,
+    /// End the program, after a question if an image is in use.
+    Quit,
 }
 
 /// Everything the program was started with.
@@ -1523,6 +1525,8 @@ impl App {
                 self.key(k, KeyModifiers::NONE);
                 self.input |= typing && self.screen == Screen::Console && self.unlocked;
             }
+            // Not as the key q, which is a letter while a filter is typed.
+            Hit::Quit => self.ask_quit(),
             Hit::InputOff => self.input = false,
             Hit::Nav(i) => self.open(NAV[i]),
             Hit::Tab(i) => self.connect(i),

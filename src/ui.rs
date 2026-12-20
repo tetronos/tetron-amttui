@@ -438,7 +438,10 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
 /// One tab for each machine, with its state. The chosen one is always visible.
 fn top_bar(app: &mut App, c: &mut Canvas) {
     const POWER: &str = "[ Power ]";
-    let room = c.w - POWER.len() - 1;
+    const QUIT: &str = "[ Quit ]";
+    // Both buttons with the space between them, at the right end.
+    let right = POWER.len() + 1 + QUIT.len();
+    let room = c.w - right - 1;
     let tabs: Vec<(String, Kind)> = app
         .machines
         .iter()
@@ -463,8 +466,8 @@ fn top_bar(app: &mut App, c: &mut Canvas) {
         app.hits.push((Rect::new(x, 0, t.len(), 1), Hit::Tab(i)));
         x += t.len() + 1;
     }
-    let x = c.w - POWER.len();
-    buttons(app, c, x, 0, c.w, &[(POWER, key('p'), Kind::Head)]);
+    let x = c.w - right;
+    buttons(app, c, x, 0, c.w, &[(POWER, key('p'), Kind::Head), (QUIT, Hit::Quit, Kind::Head)]);
 }
 
 fn draw_nav(app: &mut App, c: &mut Canvas, r: Rect) {
@@ -1169,6 +1172,35 @@ mod tests {
         assert!(l.shown().contains("MACHINES (1)"));
         l.click("q quit");
         assert!(l.app.quit);
+    }
+
+    #[test]
+    fn the_quit_button() {
+        // On the smallest terminal too, where the keys below do not all fit.
+        let mut l = Lab::new(&["nuc1", "lab2"]);
+        l.press("?");
+        // Behind a dialog it is dead.
+        l.click("[ Quit ]");
+        assert!(!l.app.quit);
+        l.press("\x1b");
+        l.size = (MIN_W, MIN_H);
+        l.click("[ Quit ]");
+        assert!(l.app.quit);
+        // In a filter q is a letter, but the button still quits.
+        let mut l = Lab::new(&["nuc1"]);
+        l.app.filtering = true;
+        l.click("[ Quit ]");
+        assert!(l.app.quit);
+        // While typing, and nothing of it goes to the machine.
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        let (c, typed) = tetron_amttui::console::Console::fake(b"testbox login: ");
+        l.app.machines[0].console = Some(c);
+        l.press("uo\n");
+        assert!(l.app.typing());
+        l.click("[ Quit ]");
+        assert!(l.app.quit && typed.try_recv().is_err());
     }
 
     #[test]
