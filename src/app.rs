@@ -190,7 +190,8 @@ pub enum Do {
 #[derive(Debug, Clone)]
 pub enum Mode {
     Normal,
-    Help,
+    /// The first line that is visible.
+    Help(usize),
     Message(String, Vec<String>),
     /// A question. `y` or a click says yes, Enter does not.
     Ask { title: String, text: Vec<(String, Kind)>, yes: &'static str, then: Do },
@@ -227,6 +228,10 @@ pub enum Hit {
     Nothing,
     /// End the program, after a question if an image is in use.
     Quit,
+    /// Open the help, also while a filter or the console takes the keys.
+    Help,
+    /// Ask for a network to scan, from any screen.
+    Scan,
 }
 
 /// Everything the program was started with.
@@ -821,7 +826,7 @@ impl App {
                 }
                 KeyCode::Char('z') => self.zoom = !self.zoom,
                 KeyCode::Char('p') => self.open_power(),
-                KeyCode::Char('?') => self.mode = Mode::Help,
+                KeyCode::Char('?') => self.mode = Mode::Help(0),
                 KeyCode::Tab => self.nav = true,
                 _ => self.say(Kind::Warn, format!("after {}: . input off, z zoom, p power, [ scroll, ? help, Tab screens", self.prefix_name())),
             }
@@ -1286,7 +1291,15 @@ impl App {
             Mode::Normal if self.filtering => self.key_filter(code),
             Mode::Normal => self.key_normal(code),
             // Any key closes these.
-            Mode::Help | Mode::Message(..) => {}
+            Mode::Message(..) => {}
+            // The drawing keeps the line inside the text.
+            Mode::Help(at) => match code {
+                KeyCode::Up => self.mode = Mode::Help(at.saturating_sub(1)),
+                KeyCode::Down => self.mode = Mode::Help(at + 1),
+                KeyCode::PageUp => self.mode = Mode::Help(at.saturating_sub(8)),
+                KeyCode::PageDown => self.mode = Mode::Help(at + 8),
+                _ => {}
+            },
             Mode::Wait(w) => {
                 if code != KeyCode::Esc {
                     self.mode = Mode::Wait(w);
@@ -1399,7 +1412,7 @@ impl App {
         let page = self.rows.saturating_sub(1).max(1) as isize;
         match code {
             KeyCode::Char('q') => self.ask_quit(),
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help(0),
             KeyCode::Char('u') => self.toggle_lock(),
             KeyCode::Char('p') => self.open_power(),
             KeyCode::Char('w') => self.open_web(),
@@ -1527,6 +1540,8 @@ impl App {
             }
             // Not as the key q, which is a letter while a filter is typed.
             Hit::Quit => self.ask_quit(),
+            Hit::Help => self.mode = Mode::Help(0),
+            Hit::Scan => self.mode = Mode::Scan(own_network()),
             Hit::InputOff => self.input = false,
             Hit::Nav(i) => self.open(NAV[i]),
             Hit::Tab(i) => self.connect(i),

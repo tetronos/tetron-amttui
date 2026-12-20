@@ -10,7 +10,7 @@
 //! address = "192.0.2.199"        # or several: ["192.0.2.199", "192.0.2.198"]
 //! user = "admin"                 # optional, admin if missing
 //! pass_file = "~/.amt-pass"      # mode 0600, password in the first line
-//! fingerprint = "23:40:95:..."   # SHA-256 of the AMT certificate
+//! fingerprint = "AB:CD:EF:..."   # SHA-256 of the AMT certificate
 //! # tls = false                  # only for old machines without TLS
 //! ```
 //!

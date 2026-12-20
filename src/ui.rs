@@ -103,6 +103,9 @@ fn stop_word(e: &Error) -> &'static str {
 /// What the user can do about a machine that is not ready.
 fn advice(m: &Machine) -> Option<(String, Kind)> {
     match m.state.as_ref()? {
+        State::Lost { why, tries, .. } if *why == Error::NotFound.to_string() => {
+            Some((format!("{why} (try {tries}). Looking again. After a restart this is normal for a while. If its address has changed, scan the network."), Kind::Warn))
+        }
         State::Lost { why, tries, .. } => Some((format!("{why} (try {tries}). Looking again."), Kind::Warn)),
         State::Stopped(e @ (Error::NotPinned | Error::WrongCertificate { .. })) => Some((format!("{e} Key c looks at the certificate."), Kind::Bad)),
         State::Stopped(e) => Some((format!("{e} Key r tries again."), Kind::Bad)),
@@ -332,10 +335,10 @@ fn details(m: &Machine, web: Option<std::net::SocketAddr>, width: usize) -> Vec<
     };
     let (word, kind) = state_word(m);
     put("state", &word, kind);
-    put("user", &t.user, Kind::Normal);
+    put("AMT user", &t.user, Kind::Normal);
     if t.tls {
-        let f = t.fingerprint.map(|f| f.to_string());
-        put("cert", &f.map_or("not accepted yet".into(), |f| format!("{}..{}", &f[..8], &f[f.len() - 2..])), Kind::Normal);
+        // The certificate itself is shown by the key c.
+        put("TLS", if t.fingerprint.is_some() { "cert saved" } else { "no cert yet" }, Kind::Normal);
     } else {
         put("TLS", "NO TLS", Kind::Bad);
     }
@@ -352,8 +355,14 @@ fn details(m: &Machine, web: Option<std::net::SocketAddr>, width: usize) -> Vec<
         }
         put("consent", f.consent.as_deref().unwrap_or("?"), Kind::Normal);
     }
-    put("may be at", &t.addresses.join(" "), Kind::Normal);
-    put("password file", &t.pass_file, Kind::Normal);
+    // All saved addresses, because AMT can move between them. The one that
+    // answered is marked, so that it is clear why there are several.
+    v.push(line(if t.addresses.len() > 1 { "addresses" } else { "address" }, Kind::Dim));
+    for a in &t.addresses {
+        let used = m.address.as_ref() == Some(a);
+        let text = if used { format!("{a} (in use)") } else { a.clone() };
+        v.extend(wrap(&text, width).into_iter().map(|l| line(l, if used { Kind::Good } else { Kind::Normal })));
+    }
     v
 }
 
@@ -389,6 +398,68 @@ fn buttons(app: &mut App, c: &mut Canvas, mut x: usize, y: usize, end: usize, li
     }
 }
 
+/// Row and column of each label, and of the "more" label if there is one.
+type Places = (Vec<(usize, usize)>, Option<(usize, usize)>);
+
+/// Places for labels of these sizes, row by row: a label that does not fit
+/// starts a new row. If they need more than `max` rows, the last ones are left
+/// out and the second value is the place of a "more" label, whose size depends
+/// on how many are missing. So nothing is ever left out without a sign.
+fn flow(sizes: &[usize], gap: usize, width: usize, max: usize, more: impl Fn(usize) -> usize) -> Places {
+    let place = |sizes: &[usize]| {
+        let (mut row, mut x) = (0, 0);
+        let mut out = vec![];
+        for n in sizes {
+            if x > 0 && x + n > width {
+                (row, x) = (row + 1, 0);
+            }
+            out.push((row, x));
+            x += n + gap;
+        }
+        out
+    };
+    let all = place(sizes);
+    if all.last().is_none_or(|(row, _)| *row < max) {
+        return (all, None);
+    }
+    // As many as possible, so that "more" still fits behind them.
+    for n in (0..sizes.len()).rev() {
+        let mut some = sizes[..n].to_vec();
+        some.push(more(sizes.len() - n));
+        let mut at = place(&some);
+        if let Some(last) = at.pop()
+            && (last.0 < max || n == 0)
+        {
+            return (at, Some(last));
+        }
+    }
+    (vec![], None)
+}
+
+fn more_button(n: usize) -> String {
+    format!("[ +{n} more ]")
+}
+
+/// How many rows these buttons need, at most `max`.
+fn button_rows(list: &[(&str, Hit, Kind)], width: usize, max: usize) -> usize {
+    let sizes: Vec<usize> = list.iter().map(|b| b.0.len()).collect();
+    let (at, more) = flow(&sizes, 1, width, max, |n| more_button(n).len());
+    more.or(at.last().copied()).map_or(0, |(row, _)| row + 1)
+}
+
+/// Buttons in as many rows as `r` has. If that is not enough, the last one
+/// opens the help, which names all keys.
+fn button_block(app: &mut App, c: &mut Canvas, r: Rect, list: &[(&str, Hit, Kind)]) {
+    let sizes: Vec<usize> = list.iter().map(|b| b.0.len()).collect();
+    let (at, more) = flow(&sizes, 1, r.w, r.h, |n| more_button(n).len());
+    for ((row, x), b) in at.iter().zip(list) {
+        buttons(app, c, r.x + x, r.y + row, r.x + r.w, &[*b]);
+    }
+    if let Some((row, x)) = more {
+        buttons(app, c, r.x + x, r.y + row, r.x + r.w, &[(&more_button(list.len() - at.len()), Hit::Help, Kind::Head)]);
+    }
+}
+
 fn key(c: char) -> Hit {
     Hit::Key(KeyCode::Char(c))
 }
@@ -408,7 +479,8 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
     top_bar(app, &mut c);
 
     // Panes next to each other share one column of their border.
-    let (top, height) = (1, h - 3);
+    let keys = key_rows(app, w, h);
+    let (top, height) = (1, h - 2 - keys);
     // The console needs the room more than the details do.
     let show_details = if w >= WIDE && app.screen != Screen::Console { !app.details } else { app.details };
     let (mut left, mut right) = (0, w);
@@ -430,7 +502,7 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
     if w >= MEDIUM || app.nav {
         draw_nav(app, &mut c, Rect::new(0, top, NAV_W + 2, height));
     }
-    bottom(app, &mut c);
+    bottom(app, &mut c, keys);
     draw_mode(app, &mut c);
     c
 }
@@ -438,10 +510,7 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
 /// One tab for each machine, with its state. The chosen one is always visible.
 fn top_bar(app: &mut App, c: &mut Canvas) {
     const POWER: &str = "[ Power ]";
-    const QUIT: &str = "[ Quit ]";
-    // Both buttons with the space between them, at the right end.
-    let right = POWER.len() + 1 + QUIT.len();
-    let room = c.w - right - 1;
+    let room = c.w - POWER.len() - 1;
     let tabs: Vec<(String, Kind)> = app
         .machines
         .iter()
@@ -466,8 +535,8 @@ fn top_bar(app: &mut App, c: &mut Canvas) {
         app.hits.push((Rect::new(x, 0, t.len(), 1), Hit::Tab(i)));
         x += t.len() + 1;
     }
-    let x = c.w - right;
-    buttons(app, c, x, 0, c.w, &[(POWER, key('p'), Kind::Head), (QUIT, Hit::Quit, Kind::Head)]);
+    let x = c.w - POWER.len();
+    buttons(app, c, x, 0, c.w, &[(POWER, key('p'), Kind::Head)]);
 }
 
 fn draw_nav(app: &mut App, c: &mut Canvas, r: Rect) {
@@ -503,6 +572,8 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     if app.screen == Screen::Console {
         return draw_console(app, c, a);
     }
+    // A machine that is not found may have got another address.
+    let moved = app.machine().is_some_and(|m| matches!(&m.state, Some(State::Lost { why, .. }) if *why == Error::NotFound.to_string()));
     let list: &[(&str, Hit, Kind)] = match app.screen {
         Screen::Console => &[],
         Screen::Media if app.machine().is_some_and(|m| m.media.is_some()) => &[("[ Detach ]", key('x'), Kind::Head), ("[ Console ]", key('o'), Kind::Head), ("[ Power ]", key('p'), Kind::Head)],
@@ -530,19 +601,22 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
             ("[ Certificate ]", key('c'), Kind::Head),
             ("[ Scan network ]", key('s'), Kind::Head),
         ],
+        Screen::Info if moved => &[("[ Scan network ]", Hit::Scan, Kind::Sel), ("[ Read again ]", key('r'), Kind::Head), ("[ Disconnect ]", key('D'), Kind::Head)],
         Screen::Info => &[("[ Power ]", key('p'), Kind::Head), ("[ Console ]", key('o'), Kind::Head), ("[ Screen ]", key('w'), Kind::Head), ("[ Boot ISO ]", key('b'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Disconnect ]", key('D'), Kind::Head)],
         Screen::Events => &[("[ Filter ]", key('/'), Kind::Head), ("[ Read again ]", key('r'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)],
     };
-    // The last row is for the buttons, the one above it stays empty.
-    buttons(app, c, a.x + 1, a.y + a.h - 1, a.x + a.w, list);
+    // The last rows are for the buttons, the one above them stays empty. At
+    // least three rows are left for the text.
     let width = a.w.saturating_sub(2);
+    let below = button_rows(list, a.w - 1, a.h.saturating_sub(4).max(1));
+    button_block(app, c, Rect::new(a.x + 1, a.y + a.h - below, a.w - 1, below), list);
     let lines = content(app, width);
     // The head of the list of machines does not scroll.
     let head = usize::from(app.screen == Screen::Machines && !app.machines.is_empty());
     if head == 1 {
         put(c, a.x + 1, a.y, width, &lines[0]);
     }
-    let rows = a.h.saturating_sub(2 + head).max(1);
+    let rows = a.h.saturating_sub(1 + below + head).max(1);
     app.rows = rows;
     let body = &lines[head..];
     let cursor = match app.screen {
@@ -662,7 +736,8 @@ fn draw_console(app: &mut App, c: &mut Canvas, a: Rect) {
         c.text(a.x + 1, y - 1, a.w.saturating_sub(2), &t, k);
     }
     let input = if app.input { ("[ Input off ]", Hit::InputOff, Kind::Sel) } else { ("[ Input on ]", ENTER, Kind::Head) };
-    buttons(app, c, a.x + 1, y, a.x + a.w, &[input, ("[ Zoom ]", key('z'), Kind::Head), ("[ Close console ]", key('x'), Kind::Head), ("[ Power ]", key('p'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)]);
+    // One row only: each further one would hide a line of the machine.
+    button_block(app, c, Rect::new(a.x + 1, y, a.w - 1, 1), &[input, ("[ Zoom ]", key('z'), Kind::Head), ("[ Close console ]", key('x'), Kind::Head), ("[ Power ]", key('p'), Kind::Head), ("[ Export ]", key('e'), Kind::Head)]);
 }
 
 /// The console on the whole terminal, with one line for us.
@@ -678,9 +753,52 @@ fn draw_zoom(app: &mut App, c: &mut Canvas) {
     c.text(17, y, c.w.saturating_sub(17), &format!("{name} | {word} | {keys}"), kind);
 }
 
+/// The keys for the bottom rows. Help and quit come first, as in
+/// tetron-bmctui: they are never left out.
+fn key_hints(app: &App, w: usize) -> Vec<String> {
+    let list = match app.screen {
+        // Here q and ? go to the machine, so quit is a button.
+        Screen::Console if app.typing() => {
+            let keys = ". input off  z zoom  p power  [ scroll  ? help";
+            let prefix = app.prefix_name();
+            if w >= MEDIUM { format!("[ Quit ]  all keys go to the machine, except {prefix}  then: {keys}") } else { format!("[ Quit ]  {prefix} then:  {keys}") }
+        }
+        screen => format!(
+            "? help  q quit  {}",
+            match screen {
+                Screen::Machines => "Enter connect  D disconnect  a add  E edit  x remove  c certificate  s scan  u unlock  d details",
+                Screen::Info => "o console  w screen  p power  u unlock  b boot an ISO  r read again  v events  D disconnect",
+                Screen::Media => "Enter start  f choose image  n second drive  x detach  o console  u unlock  p power  Esc back",
+                Screen::Console => "Enter type  o open  x close  z zoom  Up/PgUp scroll  p power  e export  Esc back",
+                Screen::Events => "/ filter  r read again  e export  Esc back  1-9 machine  p power",
+            }
+        ),
+    };
+    // Two spaces separate the keys.
+    list.split("  ").map(str::to_string).collect()
+}
+
+fn more_keys(n: usize) -> String {
+    format!("+{n} more")
+}
+
+/// Where the keys go, and "more" if some are left out.
+fn key_places(app: &App, keys: &[String], w: usize, h: usize) -> Places {
+    // A short window and the console need their lines for other things.
+    let max = if h < 16 || app.screen == Screen::Console { 1 } else { 2 };
+    let sizes: Vec<usize> = keys.iter().map(|k| k.chars().count()).collect();
+    flow(&sizes, 2, w - 1, max, |n| more_keys(n).len())
+}
+
+/// How many rows the keys need.
+fn key_rows(app: &App, w: usize, h: usize) -> usize {
+    let (at, more) = key_places(app, &key_hints(app, w), w, h);
+    more.or(at.last().copied()).map_or(1, |(row, _)| row + 1)
+}
+
 /// The status line and the keys.
-fn bottom(app: &mut App, c: &mut Canvas) {
-    let y = c.h - 2;
+fn bottom(app: &mut App, c: &mut Canvas, rows: usize) {
+    let y = c.h - 1 - rows;
     let (lock, kind) = if app.unlocked { ("UNLOCKED", Kind::Warn) } else { ("read-only", Kind::Dim) };
     buttons(app, c, 1, y, c.w, &[(lock, key('u'), kind)]);
     let x = lock.len() + 2;
@@ -688,29 +806,20 @@ fn bottom(app: &mut App, c: &mut Canvas) {
     let step = app.machine().and_then(|m| if let Some(State::Busy(s)) = &m.state { Some((format!("{}: {s}", m.target.name), Kind::Warn)) } else { None });
     let (text, kind) = step.unwrap_or_else(|| app.status.clone());
     c.text(x, y, c.w.saturating_sub(x), &format!("| {text}"), kind);
-    let typing = format!("all keys go to the machine, except {}  then: . input off  z zoom  p power  [ scroll  ? help", app.prefix_name());
-    let keys = match app.screen {
-        Screen::Machines => "Enter connect  D disconnect  a add  E edit  x remove  c certificate  s scan  u unlock  d details  ? help  q quit",
-        Screen::Info => "o console  w screen  p power  u unlock  b boot an ISO  r read again  v events  D disconnect  ? help  q quit",
-        Screen::Media => "Enter start  f choose image  n second drive  x detach  o console  u unlock  p power  Esc back  ? help  q quit",
-        Screen::Console if app.typing() => &typing,
-        Screen::Console => "Enter type  o open  x close  z zoom  Up/PgUp scroll  p power  e export  Esc back  ? help  q quit",
-        Screen::Events => "/ filter  r read again  e export  Esc back  1-9 machine  p power  ? help  q quit",
-    };
-    let mut x = 1;
-    // Two spaces separate the keys. Each one can be clicked as well.
-    for part in keys.split("  ") {
-        let n = part.chars().count();
-        if x + n > c.w {
-            break;
-        }
-        let word = part.split(' ').next().unwrap_or_default();
-        c.text(x, y + 1, n, part, Kind::Dim);
+    // Each one can be clicked as well.
+    let keys = key_hints(app, c.w);
+    let (at, more) = key_places(app, &keys, c.w, c.h);
+    for ((row, x), part) in at.iter().zip(&keys) {
+        let (x, y, n) = (x + 1, y + 1 + row, part.chars().count());
+        let word = if part == "[ Quit ]" { part } else { part.split(' ').next().unwrap_or_default() };
+        c.text(x, y, n, part, Kind::Dim);
         if let Some(hit) = hint_key(part, word) {
-            c.text(x, y + 1, word.len(), word, Kind::Head);
-            app.hits.push((Rect::new(x, y + 1, n, 1), hit));
+            c.text(x, y, word.len(), word, Kind::Head);
+            app.hits.push((Rect::new(x, y, n, 1), hit));
         }
-        x += n + 2;
+    }
+    if let Some((row, x)) = more {
+        buttons(app, c, x + 1, y + 1 + row, c.w, &[(&more_keys(keys.len() - at.len()), Hit::Help, Kind::Head)]);
     }
 }
 
@@ -721,7 +830,10 @@ fn hint_key(part: &str, word: &str) -> Option<Hit> {
     Some(match (word, chars.next(), chars.next()) {
         // Both end typing, and have no meaning without the command key.
         _ if part.ends_with(". input off") => Hit::InputOff,
+        // Not as keys: a filter that is being typed would take them.
+        _ if part == "[ Quit ]" || part == "q quit" => Hit::Quit,
         ("[", ..) => Hit::InputOff,
+        ("?", ..) => Hit::Help,
         ("Enter", ..) => ENTER,
         ("Esc", ..) => ESC,
         ("Tab", ..) => Hit::Key(KeyCode::Tab),
@@ -732,25 +844,61 @@ fn hint_key(part: &str, word: &str) -> Option<Hit> {
 
 // ----- dialogs ----------------------------------------------------------------
 
-/// A box in the middle for `lines` rows, and the area inside it.
-fn dialog(app: &mut App, c: &mut Canvas, title: &str, width: usize, rows: usize) -> Rect {
-    let (w, h) = ((width + 4).min(c.w), (rows + 2).min(c.h));
+/// The most rows that the buttons of a dialog may take.
+const DIALOG_BUTTONS: usize = 4;
+
+/// A box in the middle for `rows` rows, and the area inside it. The last row
+/// of the area is the first one of the buttons. If they need more rows, the
+/// box is higher, and those are below the area.
+fn dialog(app: &mut App, c: &mut Canvas, title: &str, width: usize, rows: usize, list: &[(&str, Hit, Kind)]) -> Rect {
+    let w = (width + 4).min(c.w);
+    let extra = button_rows(list, w - 4, DIALOG_BUTTONS).saturating_sub(1);
+    let h = (rows + extra + 2).min(c.h);
     let r = Rect::new((c.w - w) / 2, (c.h - h) / 2, w, h);
     // What is behind a dialog can not be clicked.
     app.hits.push((Rect::new(0, 0, c.w, c.h), Hit::Nothing));
     pane(c, r, title, true);
-    Rect::new(r.x + 2, r.y + 1, w - 4, h - 2)
+    Rect::new(r.x + 2, r.y + 1, w - 4, h - 2 - extra)
+}
+
+/// The buttons of a dialog. Drawn last, so that a long text in a low window
+/// can not cover them.
+fn dialog_buttons(app: &mut App, c: &mut Canvas, a: Rect, list: &[(&str, Hit, Kind)]) {
+    let r = Rect::new(a.x, a.y + a.h - 1, a.w, button_rows(list, a.w, DIALOG_BUTTONS));
+    c.clear(r);
+    button_block(app, c, r, list);
+}
+
+/// The help. In a small window it scrolls, so that every key can be read.
+fn help(app: &mut App, c: &mut Canvas, at: usize) {
+    let width = 66.min(c.w - 4);
+    // Lines that fit keep their columns.
+    let lines: Vec<String> = HELP.iter().flat_map(|l| if l.chars().count() <= width { vec![l.to_string()] } else { wrap(l, width) }).collect();
+    let list = [("[ Close ]", ESC, Kind::Sel)];
+    let a = dialog(app, c, "HELP", width, lines.len() + 2, &list);
+    let rows = a.h.saturating_sub(2).max(1);
+    let last = lines.len().saturating_sub(rows);
+    let at = at.min(last);
+    // Scrolling back starts from what is visible, not from further down.
+    app.mode = Mode::Help(at);
+    for (i, l) in lines.iter().skip(at).take(rows).enumerate() {
+        c.text(a.x, a.y + i, a.w, l, Kind::Normal);
+    }
+    if last > 0 {
+        c.text(a.x, a.y + a.h - 2, a.w, &format!("{} to {} of {}: Up, Down", at + 1, at + rows, lines.len()), Kind::Dim);
+    }
+    dialog_buttons(app, c, a, &list);
 }
 
 /// A box with text and buttons below it.
 fn text_dialog(app: &mut App, c: &mut Canvas, title: &str, text: &[(String, Kind)], list: &[(&str, Hit, Kind)]) {
     let width = 66.min(c.w - 4);
     let lines: Vec<(String, Kind)> = text.iter().flat_map(|(t, k)| wrap(t, width).into_iter().map(move |l| (l, *k))).collect();
-    let a = dialog(app, c, title, width, lines.len() + 2);
+    let a = dialog(app, c, title, width, lines.len() + 2, list);
     for (i, (t, k)) in lines.iter().enumerate().take(a.h.saturating_sub(2)) {
         c.text(a.x, a.y + i, a.w, t, *k);
     }
-    buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, list);
+    dialog_buttons(app, c, a, list);
 }
 
 const ESC: Hit = Hit::Key(KeyCode::Esc);
@@ -763,7 +911,7 @@ const HELP: [&str; 26] = [
     "1 to 9   connect to that machine",
     "m i o b v  Machines, Info, Console, Media, Events   Tab  choose",
     "p        power menu and next start",
-    "w        the screen of the machine, with MeshCommander in a browser",
+    "w        the screen of the machine, in a browser (MeshCommander)",
     "u        unlock or lock changes",
     "r        read everything again",
     "c        look at the certificate, accept a new one",
@@ -788,7 +936,7 @@ const HELP: [&str; 26] = [
 fn draw_mode(app: &mut App, c: &mut Canvas) {
     match app.mode.clone() {
         Mode::Normal => {}
-        Mode::Help => text_dialog(app, c, "HELP", &HELP.map(|l| (l.to_string(), Kind::Normal)), &[("[ Close ]", ESC, Kind::Sel)]),
+        Mode::Help(at) => help(app, c, at),
         Mode::Message(title, text) => {
             let t: Vec<_> = text.into_iter().map(|l| (l, Kind::Normal)).collect();
             text_dialog(app, c, &title, &t, &[("[ Close ]", ESC, Kind::Sel)]);
@@ -800,7 +948,8 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
             let title = if f.old.is_some() { "EDIT MACHINE" } else { "ADD MACHINE" };
             let width = 66.min(c.w - 4);
             let notes = ["Several addresses: with a comma between them.", "The password file has mode 0600 and the password in its first line.", "A typed password is saved in such a file."];
-            let a = dialog(app, c, title, width, FIELDS.len() + notes.len() + 5);
+            let choices = [("[ Next (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)];
+            let a = dialog(app, c, title, width, FIELDS.len() + notes.len() + 5, &choices);
             for (i, name) in FIELDS.iter().enumerate() {
                 let text = if i == F_PASSWORD { "*".repeat(f.text[i].0.chars().count()) } else { f.text[i].0.clone() };
                 let room = a.w.saturating_sub(16);
@@ -815,7 +964,7 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
                 c.text(a.x, a.y + FIELDS.len() + 1 + i, a.w, n, Kind::Dim);
             }
             c.text(a.x, (a.y + a.h).saturating_sub(2), a.w, &f.error, Kind::Bad);
-            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Next (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+            dialog_buttons(app, c, a, &choices);
         }
         Mode::Scan(text) => {
             let t = [(format!("Network: {text}_"), Kind::Head), ("Every address in it is asked whether it is Intel AMT. No password is sent. Only scan a network that is yours.".into(), Kind::Normal)];
@@ -823,7 +972,8 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
         }
         Mode::Files { dir, list, at, second } => {
             let title = if second { "SECOND DRIVE" } else { "CD IMAGE" };
-            let a = dialog(app, c, title, 72.min(c.w - 4), list.len().clamp(8, 20).min(c.h - 6) + 4);
+            let choices = [("[ Open (Enter) ]", ENTER, Kind::Head), ("[ Up (Backspace) ]", Hit::Key(KeyCode::Backspace), Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)];
+            let a = dialog(app, c, title, 72.min(c.w - 4), list.len().clamp(8, 20).min(c.h - 6) + 4, &choices);
             let shown = dir.display().to_string();
             // The end of a long path says more than its start.
             let skip = shown.chars().count().saturating_sub(a.w);
@@ -835,10 +985,11 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
                 app.hits.push((Rect::new(a.x, a.y + 1 + row, a.w, 1), Hit::Item(i)));
             }
             c.text(a.x, a.y + a.h - 2, a.w, "Folders and .iso or .img files. A path can be pasted, letters jump.", Kind::Dim);
-            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Open (Enter) ]", ENTER, Kind::Head), ("[ Up (Backspace) ]", Hit::Key(KeyCode::Backspace), Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+            dialog_buttons(app, c, a, &choices);
         }
         Mode::WebWhere { list, at } => {
-            let a = dialog(app, c, "SCREEN IN A BROWSER", 70.min(c.w - 4), list.len() + 6);
+            let choices = [("[ Start (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)];
+            let a = dialog(app, c, "SCREEN IN A BROWSER", 70.min(c.w - 4), list.len() + 6, &choices);
             c.text(a.x, a.y, a.w, "Starts MeshCommander. Who may open its page?", Kind::Normal);
             for (i, s) in list.iter().enumerate() {
                 let name = match &s.place {
@@ -853,7 +1004,7 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
                 Place::Local => "Every computer there. The page is not encrypted on the way.",
             };
             c.text(a.x, a.y + a.h - 3, a.w, note, if list[at].place == Place::Local { Kind::Warn } else { Kind::Dim });
-            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Start (Enter) ]", ENTER, Kind::Head), ("[ Cancel (Esc) ]", ESC, Kind::Head)]);
+            dialog_buttons(app, c, a, &choices);
         }
         Mode::WebOn => {
             let (Some(url), Some(w), Some(m)) = (app.web_url(), &app.web, app.machine()) else { return };
@@ -877,23 +1028,25 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
                 (String::new(), Kind::Normal),
                 ("g browser  l tetron-ladybird  n no monitor  x stop it  Esc close".into(), Kind::Dim),
             ];
-            let a = dialog(app, c, &title, url.chars().count().max(70).min(c.w - 4), text.len() + 2);
+            let mut choices = vec![];
+            if has_desktop() {
+                choices.push(("[ Browser ]", key('g'), Kind::Sel));
+            }
+            if in_path(LADYBIRD) {
+                choices.push(("[ tetron-ladybird ]", key('l'), if choices.is_empty() { Kind::Sel } else { Kind::Head }));
+            }
+            choices.push(("[ No monitor ]", key('n'), Kind::Head));
+            choices.extend([("[ Stop it ]", key('x'), Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)]);
+            let a = dialog(app, c, &title, url.chars().count().max(70).min(c.w - 4), text.len() + 2, &choices);
             for (i, (t, k)) in text.iter().enumerate() {
                 c.text(a.x, a.y + i, a.w, t, *k);
             }
-            let mut list = vec![];
-            if has_desktop() {
-                list.push(("[ Browser ]", key('g'), Kind::Sel));
-            }
-            if in_path(LADYBIRD) {
-                list.push(("[ tetron-ladybird ]", key('l'), if list.is_empty() { Kind::Sel } else { Kind::Head }));
-            }
-            list.push(("[ No monitor ]", key('n'), Kind::Head));
-            list.extend([("[ Stop it ]", key('x'), Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)]);
-            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &list);
+            dialog_buttons(app, c, a, &choices);
         }
         Mode::Output { target, at } => {
-            let a = dialog(app, c, "PICTURE WITHOUT A MONITOR", 70.min(c.w - 4), Change::ALL.len() + 11);
+            let (t, k) = if app.unlocked { ("[ Show commands (Enter) ]", Kind::Head) } else { ("[ Show commands (Enter) ]", Kind::Dim) };
+            let choices = [(t, ENTER, k), ("[ Back (Esc) ]", ESC, Kind::Head)];
+            let a = dialog(app, c, "PICTURE WITHOUT A MONITOR", 70.min(c.w - 4), Change::ALL.len() + 11, &choices);
             let text = [
                 "Without a monitor Linux switches the graphics outputs off, and the",
                 "remote screen is black. This switches one on, over SSH. It needs Linux",
@@ -911,11 +1064,11 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
             let y = a.y + 7 + Change::ALL.len();
             c.text(a.x, y, a.w, "All commands are shown and asked for before they run. BIOS and boot", Kind::Dim);
             c.text(a.x, y + 1, a.w, "menu stay black, they need a monitor or a dummy plug.", Kind::Dim);
-            let (t, k) = if app.unlocked { ("[ Show commands (Enter) ]", Kind::Head) } else { ("[ Show commands (Enter) ]", Kind::Dim) };
-            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[(t, ENTER, k), ("[ Back (Esc) ]", ESC, Kind::Head)]);
+            dialog_buttons(app, c, a, &choices);
         }
         Mode::Found { network, list, at } => {
-            let a = dialog(app, c, &format!("FOUND IN {network}"), 66.min(c.w - 4), list.len().min(c.h - 6) + 2);
+            let choices = [("[ Add or update (Enter) ]", ENTER, Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)];
+            let a = dialog(app, c, &format!("FOUND IN {network}"), 66.min(c.w - 4), list.len().min(c.h - 6) + 2, &choices);
             let rows = a.h.saturating_sub(2).max(1);
             let skip = (at + 1).saturating_sub(rows);
             for (row, (i, f)) in list.iter().enumerate().skip(skip).take(rows).enumerate() {
@@ -929,7 +1082,7 @@ fn draw_mode(app: &mut App, c: &mut Canvas) {
                 c.line(a.x, a.y + row, a.w, &text, if i == at { Kind::Sel } else { Kind::Normal });
                 app.hits.push((Rect::new(a.x, a.y + row, a.w, 1), Hit::Item(i)));
             }
-            buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Add or update (Enter) ]", ENTER, Kind::Head), ("[ Close (Esc) ]", ESC, Kind::Head)]);
+            dialog_buttons(app, c, a, &choices);
         }
     }
 }
@@ -943,20 +1096,31 @@ fn power_menu(app: &mut App, c: &mut Canvas, at: usize, boot: BootDevice) {
         (format!("({}) {}{}", if *b == boot { "o" } else { " " }, b.label(), if ok { "" } else { "   not supported" }), ok)
     }));
     let n = PowerAction::ALL.len();
-    let a = dialog(app, c, &title, 50.min(c.w - 4), rows.len() + 5);
-    for (i, (text, ok)) in rows.iter().enumerate() {
-        // An empty row and a heading before the boot devices.
-        let y = a.y + i + if i >= n { 2 } else { 0 };
-        if i == n {
-            c.text(a.x, y - 1, a.w, "Next start, once, from:", Kind::Dim);
-        }
+    let lock = if app.unlocked { "[ Lock (u) ]" } else { "[ Unlock (u) ]" };
+    let choices = [("[ Choose (Enter) ]", ENTER, Kind::Head), (lock, key('u'), Kind::Warn), ("[ Close (Esc) ]", ESC, Kind::Head)];
+    let a = dialog(app, c, &title, 50.min(c.w - 4), rows.len() + 5, &choices);
+    // An empty row and a heading before the boot devices.
+    let line_of = |i: usize| i + if i >= n { 2 } else { 0 };
+    // In a low window the list scrolls with the cursor. Otherwise an action
+    // could be chosen that is not visible.
+    let room = a.h.saturating_sub(2).max(1);
+    let skip = (line_of(at) + 1).saturating_sub(room);
+    let visible = skip..skip + room;
+    if visible.contains(&(n + 1)) {
+        c.text(a.x, a.y + n + 1 - skip, a.w, "Next start, once, from:", Kind::Dim);
+    }
+    for (i, (text, ok)) in rows.iter().enumerate().filter(|(i, _)| visible.contains(&line_of(*i))) {
+        let y = a.y + line_of(i) - skip;
         let kind = if i == at { Kind::Sel } else if *ok { Kind::Normal } else { Kind::Dim };
         c.line(a.x, y, a.w, &format!(" {text}"), kind);
         app.hits.push((Rect::new(a.x, y, a.w, 1), Hit::Item(i)));
     }
-    c.text(a.x, a.y + a.h - 2, a.w, "It is sent together with on, cycle or reset.", Kind::Dim);
-    let lock = if app.unlocked { "[ Lock (u) ]" } else { "[ Unlock (u) ]" };
-    buttons(app, c, a.x, a.y + a.h - 1, a.x + a.w, &[("[ Choose (Enter) ]", ENTER, Kind::Head), (lock, key('u'), Kind::Warn), ("[ Close (Esc) ]", ESC, Kind::Head)]);
+    if skip + room < line_of(rows.len()) || skip > 0 {
+        c.text(a.x, a.y + a.h - 2, a.w, "More entries: Up, Down", Kind::Dim);
+    } else {
+        c.text(a.x, a.y + a.h - 2, a.w, "It is sent together with on, cycle or reset.", Kind::Dim);
+    }
+    dialog_buttons(app, c, a, &choices);
 }
 
 /// Is there something on the screen that gets older every second?
@@ -1176,20 +1340,15 @@ mod tests {
 
     #[test]
     fn the_quit_button() {
-        // On the smallest terminal too, where the keys below do not all fit.
+        // On the smallest terminal too.
         let mut l = Lab::new(&["nuc1", "lab2"]);
-        l.press("?");
-        // Behind a dialog it is dead.
-        l.click("[ Quit ]");
-        assert!(!l.app.quit);
-        l.press("\x1b");
         l.size = (MIN_W, MIN_H);
-        l.click("[ Quit ]");
+        l.click("q quit");
         assert!(l.app.quit);
         // In a filter q is a letter, but the button still quits.
         let mut l = Lab::new(&["nuc1"]);
         l.app.filtering = true;
-        l.click("[ Quit ]");
+        l.click("q quit");
         assert!(l.app.quit);
         // While typing, and nothing of it goes to the machine.
         let mut l = Lab::new(&["nuc1"]);
@@ -1201,6 +1360,76 @@ mod tests {
         assert!(l.app.typing());
         l.click("[ Quit ]");
         assert!(l.app.quit && typed.try_recv().is_err());
+    }
+
+    #[test]
+    fn labels_flow_into_rows() {
+        let more = |n: usize| more_keys(n).len();
+        assert_eq!(flow(&[5, 5, 5], 1, 20, 1, more), (vec![(0, 0), (0, 6), (0, 12)], None));
+        assert_eq!(flow(&[5, 5, 5], 1, 11, 2, more), (vec![(0, 0), (0, 6), (1, 0)], None));
+        // Only one row: a label goes, so that "+2 more" fits.
+        assert_eq!(flow(&[5, 5, 5], 1, 14, 1, more), (vec![(0, 0)], Some((0, 6))));
+        assert_eq!(flow(&[5, 5], 1, 8, 1, more), (vec![], Some((0, 0))));
+        assert_eq!(flow(&[], 1, 8, 1, more), (vec![], None));
+    }
+
+    /// In every size each button is there, or a sign that some are missing.
+    #[test]
+    fn nothing_is_left_out_without_a_sign() {
+        const ALL: [&str; 6] = ["[ Connect ]", "[ Add ]", "[ Edit ]", "[ Remove ]", "[ Certificate ]", "[ Scan network ]"];
+        for w in MIN_W..140 {
+            for h in [MIN_H, 15, 16, 24, 40] {
+                let mut l = Lab::new(&["nuc1"]);
+                l.size = (w, h);
+                let s = l.shown();
+                assert!(ALL.iter().all(|b| s.contains(b)), "{w}x{h}\n{s}");
+                assert!(s.contains("NAME") && s.contains("nuc1 ") && s.contains("? help  q quit"), "{w}x{h}\n{s}");
+                assert!(s.contains("d details") || s.contains(" more"), "{w}x{h}\n{s}");
+            }
+        }
+        // A button in a later row works.
+        let mut l = Lab::new(&["nuc1"]);
+        l.size = (MIN_W, MIN_H);
+        l.click("[ Scan network ]");
+        assert!(l.shown().contains("SCAN NETWORK") && l.shown().contains("[ Cancel (Esc) ]"), "{}", l.shown());
+        l.press("\x1b");
+        // "more" opens the help, and that can be read to its end.
+        l.click(" more");
+        assert!(l.shown().contains("HELP") && !l.shown().contains("Changes are written"), "{}", l.shown());
+        l.press(&"$".repeat(99));
+        assert!(l.shown().contains("Changes are written"), "{}", l.shown());
+        l.press("^^^^^^^^");
+        assert!(!l.shown().contains("Changes are written"), "{}", l.shown());
+        l.press("\x1b");
+        assert!(!l.shown().contains("HELP"));
+        // Dialogs too.
+        l.app.mode = Mode::Files { dir: "/".into(), list: vec![("..".into(), true)], at: 0, second: false };
+        assert!(l.shown().contains("[ Cancel (Esc) ]"), "{}", l.shown());
+        l.press("\x1b");
+        // The power menu scrolls to the entry under the cursor.
+        l.press("\n");
+        l.wait_for("INFO: nuc1");
+        l.press("p");
+        assert!(l.shown().contains("Power on") && l.shown().contains("More entries"), "{}", l.shown());
+        l.press(&"$".repeat(20));
+        assert!(l.shown().contains("BIOS setup") && !l.shown().contains("Power on"), "{}", l.shown());
+        l.press("\x1b");
+        // On the console one row stays one row.
+        l.app.machines[0].console = Some(tetron_amttui::console::Console::fake(b"testbox login: ").0);
+        l.press("uo\n");
+        let s = l.shown();
+        assert!(s.contains("[ Quit ]") && s.contains("Ctrl-] then:") && s.contains("testbox login:") && s.matches(" more").count() == 2, "{s}");
+    }
+
+    #[test]
+    fn a_machine_that_is_not_found_offers_a_scan() {
+        let mut l = Lab::new(&["nuc1"]);
+        l.press("\n");
+        l.wait_for("NUC13L3Hv5");
+        assert!(l.shown().contains("192.0.2.1 (in use)"), "{}", l.shown());
+        l.app.machines[0].state = Some(State::Lost { since: Instant::now(), tries: 3, why: Error::NotFound.to_string() });
+        l.click("[ Scan network ]");
+        assert!(l.shown().contains("SCAN NETWORK"), "{}", l.shown());
     }
 
     #[test]
