@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "tetron-amttui"
-version = "0.1.3"
+version = "0.16.0"
 dependencies = [
  "crossterm",
  "libc",
